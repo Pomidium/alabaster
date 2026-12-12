@@ -1,0 +1,177 @@
+// Read: what a file is, and what of it can be searched.
+//
+// `read_bytes` decides from the bytes alone. Where another program on the machine could say
+// more (a PDF reader, a picture reader, ffprobe, `file`…), it says which in `need`; the shell
+// runs them, since only it can, and `settle` decides what to make of their answers.
+
+// How much of a file is looked at, in bytes.
+const HEAD: UnsignedWord = 67108864
+
+// The programs that could say more, added together in `need`.
+const NEED_PDF: UInt8 = 1
+const NEED_IMAGE: UInt8 = 2
+const NEED_MEDIA: UInt8 = 4
+const NEED_FILE: UInt8 = 8
+const NEED_DOC: UInt8 = 16
+const NEED_SQLITE: UInt8 = 32
+
+record Read { kind: UInt8, need: UInt8, details: UnsignedWord, body: UnsignedWord }
+
+function plain(reading: Reading) -> Read {
+    Read { kind: reading.kind, need: 0, details: reading.details, body: reading.body }
+}
+
+function is_media(data: &Slice<UInt8>) -> Bool
+    effects { read(data) }
+{
+    is_at(data, 4, &"ftyp", false) or is_at(data, 0, &"RIFF", false) or is_at(data, 0, &"OggS", false)
+        or is_at(data, 0, &"fLaC", false) or (is_at(data, 0, &"ID3", false) and data.len > 3 and (data[3] == 3 or data[3] == 4))
+}
+
+function is_page(name: &Slice<UInt8>, text: &Slice<UInt8>) -> Bool
+    effects { read(name), read(text) }
+{
+    if ends_with_one_of(name, 0, name.len, &".html|.htm|.xhtml|") { return true }
+    let start = trim_lo(text, 0, text.len)
+    is_at(text, start, &"<!doctype html", true) or is_at(text, start, &"<html", true)
+}
+
+// A web page in `body[0..len]` turned into its words, in place (by way of `spare`), its title
+// written to `notes`.
+function read_page(body: &mutable Slice<UInt8>, len: UnsignedWord, spare: &mutable Slice<UInt8>,
+    notes: &mutable Slice<UInt8>) -> Read
+    effects { read(body), write(body), read(spare), write(spare), read(notes), write(notes) }
+{
+    let mutable details: UnsignedWord = 0
+    let title = find(&body[0..len], 0, len, &"<title", true)
+    if title < len {
+        let lo = find(&body[0..len], title, len, &">", false)
+        let hi = find(&body[0..len], lo, len, &"</title", true)
+        if lo < hi and hi < len {
+            details = put_text(notes, 0, &"title: ")
+            details = strip_tags(&body[0..len], lo + 1, hi, &"", notes, details)
+            details = tidy(notes, 7, details)
+            if details <= 7 { details = 0 }
+        }
+    }
+    let size = strip_tags(&body[0..len], 0, len, &"p|div|li|tr|h1|h2|h3|h4|h5|h6|title|", spare, 0)
+    let copied = put(body, 0, &spare[0..spare.len], 0, size)
+    Read { kind: K_WEB, need: 0, details: details, body: tidy(body, 0, copied) }
+}
+
+// What `data` (the opening of a file called `name`, or all of it) is. Its text is written to
+// `body` and what else is known of it to `notes`. `cut` says the file goes on past `data`.
+function read_bytes(name: &Slice<UInt8>, data: &Slice<UInt8>, cut: Bool, scratch: &mutable Slice<UInt8>,
+    spare: &mutable Slice<UInt8>, body: &mutable Slice<UInt8>, notes: &mutable Slice<UInt8>) -> Read
+    effects {
+        read(name), read(data), read(scratch), write(scratch), read(spare), write(spare),
+        read(body), write(body), read(notes), write(notes)
+    }
+{
+    if data.len == 0 {
+        let said = put_text(notes, 0, &"an empty file: nothing in it (or not downloaded yet, if it sits in a cloud folder)")
+        return Read { kind: K_EMPTY, need: 0, details: said, body: 0 }
+    }
+    if is_at(data, 0, &"%PDF", false) {
+        return Read { kind: K_PDF, need: NEED_PDF, details: 0, body: pdf_words(data, scratch, body) }
+    }
+    if is_at(data, 0, &"PK", false) and data.len > 3 and data[2] == 3 and data[3] == 4 {
+        let zipped = read_zip(data, scratch, body, notes)
+        if zipped.kind != K_NONE { return plain(zipped) }
+    }
+    if is_at(data, 0, &"SQLite format 3\0", false) {
+        return Read { kind: K_DATABASE, need: NEED_SQLITE + NEED_FILE, details: 0, body: strings(data, body, 0) }
+    }
+    if data.len > 1 and data[0] == 31 and data[1] == 139 {
+        let packed = read_gzip(data, scratch, spare, body, notes)
+        if packed.kind != K_NONE { return plain(packed) }
+    }
+    if is_tar(data) { return plain(tar_reading(data, body, notes)) }
+    let size = image_size(data)
+    if size.ok or ends_with_one_of(name, 0, name.len, &".png|.jpg|.jpeg|.gif|.bmp|.webp|.heic|.heif|.tif|.tiff|.ico|.avif|") {
+        let mutable details: UnsignedWord = 0
+        if size.ok {
+            details = put_number(notes, 0, size.width)
+            details = put_byte(notes, details, 'x')
+            details = put_number(notes, details, size.height)
+        }
+        return Read { kind: K_IMAGE, need: NEED_IMAGE, details: details, body: 0 }
+    }
+    let text = as_text(data, cut, body)
+    let sounds = ends_with_one_of(name, 0, name.len,
+        &".mp3|.wav|.flac|.ogg|.oga|.opus|.m4a|.aac|.aiff|.wma|.mp4|.mov|.mkv|.avi|.webm|.m4v|.wmv|.flv|.mpg|.mpeg|.3gp|")
+    if is_media(data) or (sounds and text.ok == false) {
+        return Read { kind: K_MEDIA, need: NEED_MEDIA + NEED_FILE, details: 0, body: strings(data, body, 0) }
+    }
+    if text.ok {
+        if is_page(name, &body[0..text.len]) { return read_page(body, text.len, spare, notes) }
+        if is_at(data, 0, &"{\\rtf", false) {
+            let said = put_text(notes, 0, &"RTF document")
+            return Read { kind: K_DOCUMENT, need: NEED_DOC, details: said, body: tidy(body, 0, rtf_words(data, body)) }
+        }
+        return Read { kind: K_TEXT, need: 0, details: 0, body: text.len }
+    }
+    if ends_with_one_of(name, 0, name.len, &".doc|.pages|.wordml|.webarchive|") {
+        return Read { kind: K_DOCUMENT, need: NEED_DOC + NEED_FILE, details: 0, body: strings(data, body, 0) }
+    }
+    Read { kind: K_BINARY, need: NEED_FILE, details: 0, body: strings(data, body, 0) }
+}
+
+// The kind a file is after the other programs have had their say. A file taken for a recording
+// or a database is one only if the program for it said so, and a file taken for a document
+// only if it gave words or the bytes had already told what document it is; failing that it is
+// a binary file. Nothing else changes kind.
+function settled_kind(taken: UInt8, told: Bool, read: Bool, known: Bool) -> UInt8
+    ensures (if result == K_MEDIA or result == K_DATABASE { told } else { true })
+        and (if result == K_DOCUMENT { read or known } else { true })
+        and (result == taken or result == K_BINARY)
+    terminates
+{
+    if (taken == K_MEDIA or taken == K_DATABASE) and told == false { return K_BINARY }
+    if taken == K_DOCUMENT and read == false and known == false { return K_BINARY }
+    taken
+}
+
+// What to make of what other programs said about a file. `first` is where the fields about it
+// begin in what was asked: the kind it was taken for, the details and text the bytes gave, the
+// details and text another program gave, what `file` said, and what the user's own summarizer
+// said. Answered: the kind the file is after all, its details in `notes`, its text in `body`.
+// A program that said nothing leaves what the bytes said; a file that was taken for a document,
+// a recording or a database and could not be read as one is a binary file.
+function settle(ask: &Slice<UInt8>, first: UnsignedWord, body: &mutable Slice<UInt8>, notes: &mutable Slice<UInt8>) -> Read
+    effects { read(ask), read(body), write(body), read(notes), write(notes) }
+{
+    let kind_field = field(ask, first)
+    let own_details = field(ask, kind_field.stop)
+    let own_body = field(ask, own_details.stop)
+    let tool_details = field(ask, own_body.stop)
+    let tool_body = field(ask, tool_details.stop)
+    let file_says = field(ask, tool_body.stop)
+    let hook = field(ask, file_says.stop)
+    let taken = kind_of(&ask[kind_field.at..kind_field.stop])
+    let told = has_words(ask, tool_details.at, tool_details.stop)
+    let read = has_words(ask, tool_body.at, tool_body.stop)
+    let kind = settled_kind(taken, told, read, has_words(ask, own_details.at, own_details.stop))
+    let mutable details = own_details
+    let mutable text = own_body
+    if kind == K_BINARY {
+        details = file_says
+    } else if kind == K_PDF or kind == K_IMAGE or kind == K_MEDIA or kind == K_DATABASE {
+        if told { details = tool_details }
+        if read or kind == K_IMAGE or kind == K_MEDIA { text = tool_body }
+    } else if kind == K_DOCUMENT and read {
+        text = tool_body
+    }
+    let lo = trim_lo(ask, text.at, text.stop)
+    let len = whole_chars(&body[0..body.len], put(body, 0, ask, lo, trim_hi(ask, lo, text.stop)))
+    let mutable w = put(notes, 0, ask, trim_lo(ask, details.at, details.stop), trim_hi(ask, details.at, details.stop))
+    if kind == K_IMAGE and len > 0 {
+        if w > 0 { w = put_byte(notes, w, '\n') }
+        w = put_text(notes, w, &"text in the image:")
+    }
+    if has_words(ask, hook.at, hook.stop) {
+        if w > 0 { w = put_byte(notes, w, '\n') }
+        w = put(notes, w, ask, trim_lo(ask, hook.at, hook.stop), trim_hi(ask, hook.at, hook.stop))
+    }
+    Read { kind: kind, need: 0, details: w, body: len }
+}

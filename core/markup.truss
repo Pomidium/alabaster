@@ -1,0 +1,180 @@
+// Markup: the words of a page or document written with tags (HTML, the XML inside Word,
+// PowerPoint, Excel, OpenDocument and EPUB files), without the tags.
+
+// Whether `data[lo..hi]` is one of the names in `list`, each closed by a `|`. Case is ignored;
+// the list is given in small letters.
+function name_in(data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord, list: &Slice<UInt8>) -> Bool
+    effects { read(data), read(list) }
+{
+    if hi <= lo { return false }
+    let mutable start: UnsignedWord = 0
+    let mutable at: UnsignedWord = 0
+    while at < list.len {
+        if list[at] == '|' {
+            if at - start == hi - lo and is_at(data, lo, &list[start..at], true) { return true }
+            start = at + 1
+        }
+        at = at + 1
+    }
+    false
+}
+
+// What stands at `data[at]` when it is a character written as `&name;` or `&#number;`:
+// how many bytes it takes there (none when it is not one) and the character.
+record Entity { len: UnsignedWord, scalar: UInt32 }
+
+function entity(data: &Slice<UInt8>, at: UnsignedWord, hi: UnsignedWord) -> Entity
+    effects { read(data) }
+{
+    let none = Entity { len: 0, scalar: 0 }
+    if is_at(data, at, &"&amp;", false) { return Entity { len: 5, scalar: 38 } }
+    if is_at(data, at, &"&lt;", false) { return Entity { len: 4, scalar: 60 } }
+    if is_at(data, at, &"&gt;", false) { return Entity { len: 4, scalar: 62 } }
+    if is_at(data, at, &"&quot;", false) { return Entity { len: 6, scalar: 34 } }
+    if is_at(data, at, &"&apos;", false) { return Entity { len: 6, scalar: 39 } }
+    if is_at(data, at, &"&nbsp;", false) { return Entity { len: 6, scalar: 32 } }
+    if is_at(data, at, &"&#", false) == false { return none }
+    let mutable cursor = at + 2
+    let hex = cursor < hi and cursor < data.len and lower(data[cursor]) == 'x'
+    if hex { cursor = cursor + 1 }
+    let mutable value: UInt32 = 0
+    let mutable digits: UnsignedWord = 0
+    while cursor < hi and cursor < data.len and digits < 7 {
+        let byte = lower(data[cursor])
+        if is_digit(byte) {
+            value = value * (if hex { 16 } else { 10 }) + UInt32(byte - '0')
+        } else if hex and byte >= 'a' and byte <= 'f' {
+            value = value * 16 + UInt32(byte - 'a') + 10
+        } else if byte == ';' and digits > 0 and value > 0 and value <= 1114111 and (value < 55296 or value > 57343) {
+            return Entity { len: cursor + 1 - at, scalar: value }
+        } else {
+            return none
+        }
+        digits = digits + 1
+        cursor = cursor + 1
+    }
+    none
+}
+
+// The words of `data[lo..hi]` written at `at`: tags gone, a new line where a tag named in
+// `breaks` closes or a line break stands, a space for a tab or a table cell, `&…;` characters
+// as themselves, scripts and styles left out.
+function strip_tags(data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord, breaks: &Slice<UInt8>,
+    out: &mutable Slice<UInt8>, at: UnsignedWord) -> UnsignedWord
+    imports U = Utf8
+    effects { read(data), read(breaks), write(out) }
+{
+    let stop = if hi < data.len { hi } else { data.len }
+    let mutable r = lo
+    let mutable w = at
+    while r < stop and w < out.len {
+        let byte = data[r]
+        if byte == '<' {
+            if is_at(data, r, &"<!--", false) {
+                let end = find(data, r + 4, stop, &"-->", false)
+                r = if end < stop { end + 3 } else { stop }
+            } else {
+                let close = find(data, r + 1, stop, &">", false)
+                if close >= stop {
+                    w = put_byte(out, w, byte)
+                    r = r + 1
+                } else {
+                    let closing = data[r + 1] == '/'
+                    let name = if closing { r + 2 } else { r + 1 }
+                    let mutable end = name
+                    while end < close and (is_letter(data[end]) or is_digit(data[end]) or data[end] == ':'
+                        or data[end] == '-' or data[end] == '_') { end = end + 1 }
+                    r = close + 1
+                    if closing {
+                        if name_in(data, name, end, breaks) { w = put_byte(out, w, '\n') }
+                    } else if name_in(data, name, end, &"br|w:br|w:cr|text:line-break|") {
+                        w = put_byte(out, w, '\n')
+                    } else if name_in(data, name, end, &"w:tab|text:tab|text:s|td|th|") {
+                        w = put_byte(out, w, ' ')
+                    } else if name_in(data, name, end, &"script|style|") {
+                        let after = if end - name == 5 { find(data, r, stop, &"</style", true) }
+                            else { find(data, r, stop, &"</script", true) }
+                        let done = find(data, after, stop, &">", false)
+                        r = if done < stop { done + 1 } else { stop }
+                        w = put_byte(out, w, ' ')
+                    }
+                }
+            }
+        } else if byte == '&' {
+            let it = entity(data, r, stop)
+            if it.len == 0 {
+                w = put_byte(out, w, byte)
+                r = r + 1
+            } else {
+                w = put_scalar(out, w, it.scalar)
+                r = r + it.len
+            }
+        } else {
+            w = put_byte(out, w, byte)
+            r = r + 1
+        }
+    }
+    w
+}
+
+// `text[lo..len]` tidied in place: each run of spaces one space, no space at either end of a
+// line, no empty line. The new length.
+function tidy(text: &mutable Slice<UInt8>, lo: UnsignedWord, len: UnsignedWord) -> UnsignedWord
+    effects { read(text), write(text) }
+    ensures result <= len or result == lo
+{
+    let stop = if len < text.len { len } else { text.len }
+    if lo >= stop { return lo }
+    let mutable r = lo
+    let mutable w = lo
+    let mutable line = lo
+    while r < stop
+        invariant lo <= line and line <= w and w <= r and r <= stop
+    {
+        let byte = text[r]
+        if byte == '\n' or byte == '\r' or byte == 11 or byte == 12 {
+            if w > line and text[w - 1] == ' ' { w = w - 1 }
+            if w > line {
+                text[w] = '\n'
+                w = w + 1
+                line = w
+            }
+        } else if byte == ' ' or byte == '\t' {
+            if w > line and text[w - 1] != ' ' {
+                text[w] = ' '
+                w = w + 1
+            }
+        } else {
+            text[w] = byte
+            w = w + 1
+        }
+        r = r + 1
+    }
+    if w > line and text[w - 1] == ' ' { w = w - 1 }
+    if w > lo and text[w - 1] == '\n' { w = w - 1 }
+    w
+}
+
+// The words of a Rich Text file, roughly: its commands and braces left out.
+function rtf_words(data: &Slice<UInt8>, out: &mutable Slice<UInt8>) -> UnsignedWord
+    effects { read(data), write(out) }
+{
+    let mutable r: UnsignedWord = 0
+    let mutable w: UnsignedWord = 0
+    while r < data.len and w < out.len {
+        let byte = data[r]
+        if byte == '{' or byte == '}' {
+            r = r + 1
+        } else if byte == 92 and r + 1 < data.len and data[r + 1] >= 'a' and data[r + 1] <= 'z' {
+            r = r + 1
+            while r < data.len and data[r] >= 'a' and data[r] <= 'z' { r = r + 1 }
+            if r < data.len and data[r] == '-' { r = r + 1 }
+            while r < data.len and is_digit(data[r]) { r = r + 1 }
+            if r < data.len and data[r] == ' ' { r = r + 1 }
+        } else {
+            w = put_byte(out, w, byte)
+            r = r + 1
+        }
+    }
+    w
+}

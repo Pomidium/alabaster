@@ -1,0 +1,222 @@
+// Summary: the few lines that stand for a file, and what ties a text to other files.
+
+function kind_name(out: &mutable Slice<UInt8>, at: UnsignedWord, kind: UInt8) -> UnsignedWord
+    effects { write(out) }
+{
+    if kind == K_TEXT { return put_text(out, at, &"text") }
+    if kind == K_DOCUMENT { return put_text(out, at, &"document") }
+    if kind == K_PDF { return put_text(out, at, &"pdf") }
+    if kind == K_IMAGE { return put_text(out, at, &"image") }
+    if kind == K_MEDIA { return put_text(out, at, &"media") }
+    if kind == K_ARCHIVE { return put_text(out, at, &"archive") }
+    if kind == K_DATABASE { return put_text(out, at, &"database") }
+    if kind == K_WEB { return put_text(out, at, &"web page") }
+    if kind == K_EMPTY { return put_text(out, at, &"empty") }
+    put_text(out, at, &"binary")
+}
+
+// The kind a word names; K_BINARY for a word that names none.
+function kind_of(word: &Slice<UInt8>) -> UInt8
+    effects { read(word) }
+{
+    let mutable name: [UInt8; 16] = [0; 16]
+    let mutable kind: UInt8 = K_TEXT
+    while kind <= K_EMPTY {
+        let end = kind_name(&mutable name, 0, kind)
+        if end == word.len and is_at(word, 0, &name[0..end], false) { return kind }
+        kind = kind + 1
+    }
+    K_BINARY
+}
+
+// Where `data[lo..hi]` begins and ends once the space around it is gone.
+function trim_lo(data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord) -> UnsignedWord
+    effects { read(data) }
+{
+    let mutable at = lo
+    while at < hi and at < data.len and is_space(data[at]) { at = at + 1 }
+    at
+}
+
+function trim_hi(data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord) -> UnsignedWord
+    effects { read(data) }
+{
+    let mutable at = if hi < data.len { hi } else { data.len }
+    while at > lo and is_space(data[at - 1]) { at = at - 1 }
+    at
+}
+
+// `data[lo..hi]` in small letters, whatever the alphabet.
+function put_lower(out: &mutable Slice<UInt8>, at: UnsignedWord, data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord)
+    -> UnsignedWord
+    imports U = Utf8, C = UnicodeCase
+    effects { write(out), read(data) }
+{
+    let stop = if hi < data.len { hi } else { data.len }
+    let mutable r = lo
+    let mutable w = at
+    while r < stop {
+        if data[r] < 128 {
+            w = put_byte(out, w, lower(data[r]))
+            r = r + 1
+        } else {
+            let step = U.next_scalar(&data[0..stop], r)
+            if step.valid and step.next > r {
+                let small = C.map_scalar(Lowercase, step.scalar)
+                if small.count >= 1 { w = put_scalar(out, w, small.first) }
+                if small.count >= 2 { w = put_scalar(out, w, small.second) }
+                if small.count >= 3 { w = put_scalar(out, w, small.third) }
+                r = step.next
+            } else {
+                w = put_byte(out, w, data[r])
+                r = r + 1
+            }
+        }
+    }
+    w
+}
+
+// A file's name without its ending, in small letters: what `[[…]]` in a text is matched with.
+function put_stem(out: &mutable Slice<UInt8>, at: UnsignedWord, name: &Slice<UInt8>) -> UnsignedWord
+    effects { write(out), read(name) }
+{
+    let mutable first: UnsignedWord = 0
+    while first < name.len and name[first] == '.' { first = first + 1 }
+    let mutable end = name.len
+    let mutable dot = name.len
+    while dot > first {
+        dot = dot - 1
+        if name[dot] == '.' {
+            end = dot
+            dot = first
+        }
+    }
+    put_lower(out, at, name, 0, end)
+}
+
+// The names a text mentions as `[[name]]`, `[[name|shown]]` or `[[name#part]]`, one a line,
+// in small letters and without the folders in front.
+function mentions(text: &Slice<UInt8>, out: &mutable Slice<UInt8>) -> UnsignedWord
+    effects { read(text), write(out) }
+{
+    let mutable w: UnsignedWord = 0
+    let mutable cursor: UnsignedWord = 0
+    while cursor < text.len {
+        let open = find(text, cursor, text.len, &"[[", false)
+        if open >= text.len { return w }
+        let mutable end = open + 2
+        while end < text.len and text[end] != '[' and text[end] != ']' and text[end] != '\n'
+            and text[end] != '|' and text[end] != '#' { end = end + 1 }
+        let mutable close = end
+        if close < text.len and (text[close] == '|' or text[close] == '#') {
+            while close < text.len and text[close] != '[' and text[close] != ']' and text[close] != '\n' { close = close + 1 }
+        }
+        if end > open + 2 and is_at(text, close, &"]]", false) {
+            let hi = trim_hi(text, open + 2, end)
+            let mutable lo = trim_lo(text, open + 2, hi)
+            let mutable at = lo
+            while at < hi {
+                if text[at] == '/' { lo = at + 1 }
+                at = at + 1
+            }
+            if hi > lo {
+                w = put_lower(out, w, text, lo, hi)
+                w = put_byte(out, w, '\n')
+            }
+            cursor = close + 2
+        } else {
+            cursor = open + 2
+        }
+    }
+    w
+}
+
+// The first headings of a text written in Markdown, with `; ` between.
+function headings(text: &Slice<UInt8>, out: &mutable Slice<UInt8>, at: UnsignedWord) -> UnsignedWord
+    effects { read(text), write(out) }
+{
+    let mutable w = at
+    let mutable found: UnsignedWord = 0
+    let mutable line: UnsignedWord = 0
+    while line < text.len and found < 12 {
+        let end = find(text, line, text.len, &"\n", false)
+        let mutable marks = line
+        while marks < end and text[marks] == '#' { marks = marks + 1 }
+        if marks > line and marks - line <= 3 and marks < end and text[marks] == ' ' {
+            let lo = trim_lo(text, marks, end)
+            let hi = trim_hi(text, lo, end)
+            if hi > lo {
+                if found == 0 { w = put_text(out, w, &"\nheadings: ") } else { w = put_text(out, w, &"; ") }
+                w = put(out, w, text, lo, hi)
+                found = found + 1
+            }
+        }
+        line = end + 1
+    }
+    w
+}
+
+// How a text begins: its first sixty words, or four hundred characters of them.
+function beginning(text: &Slice<UInt8>, out: &mutable Slice<UInt8>, at: UnsignedWord) -> UnsignedWord
+    effects { read(text), write(out) }
+{
+    let mutable w = at
+    let mutable words: UnsignedWord = 0
+    let mutable chars: UnsignedWord = 0
+    let mutable r = trim_lo(text, 0, text.len)
+    let mutable gap = false
+    while r < text.len and words < 60 and chars < 400 {
+        let byte = text[r]
+        if is_space(byte) {
+            if gap == false { words = words + 1 }
+            gap = true
+        } else {
+            if gap {
+                w = put_byte(out, w, ' ')
+                chars = chars + 1
+                gap = false
+            }
+            w = put_byte(out, w, byte)
+            if byte < 128 or byte >= 192 { chars = chars + 1 }
+        }
+        r = r + 1
+    }
+    while r < text.len and text[r] >= 128 and text[r] < 192 {
+        w = put_byte(out, w, text[r])
+        r = r + 1
+    }
+    if has_words(text, r, text.len) { w = put_text(out, w, &"…") }
+    w
+}
+
+// The summary of a file: its name and kind, what is known about it, and how its text begins.
+function summarize(name: &Slice<UInt8>, kind: UInt8, details: &Slice<UInt8>, text: &Slice<UInt8>,
+    out: &mutable Slice<UInt8>) -> UnsignedWord
+    effects { read(name), read(details), read(text), write(out) }
+{
+    let mutable w = put(out, 0, name, 0, name.len)
+    w = put_text(out, w, &": ")
+    w = kind_name(out, w, kind)
+    let size = counts(text, text.len)
+    if kind == K_TEXT {
+        w = put_text(out, w, &", ")
+        w = put_number(out, w, size.lines)
+        w = put_text(out, w, &" lines, ")
+        w = put_number(out, w, size.words)
+        w = put_text(out, w, &" words")
+    }
+    let lo = trim_lo(details, 0, details.len)
+    let hi = trim_hi(details, lo, details.len)
+    if hi > lo {
+        w = put_byte(out, w, '\n')
+        w = put(out, w, details, lo, hi)
+    }
+    if kind == K_TEXT and ends_with_one_of(name, 0, name.len, &".md|.markdown|") { w = headings(text, out, w) }
+    if size.words > 0 {
+        w = put_text(out, w, &"\nbegins: ")
+        w = beginning(text, out, w)
+    } else if kind != K_TEXT and kind != K_EMPTY {
+        w = put_text(out, w, &"\nno readable text inside; describe it with: alabaster describe")
+    }
+    w
+}

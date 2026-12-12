@@ -1,0 +1,217 @@
+// Alabaster's core: everything Alabaster works out from bytes.
+//
+// The shell (alabaster.py) keeps the database, runs other programs and talks to whoever uses
+// it; whenever something has to be worked out, it asks here (wire.truss says how):
+//
+//   read    what each of some files is, its text, its summary, the names it mentions
+//   settle  the same, once other programs have had their say about a file
+//   match   the lines of some texts where the words searched for stand
+
+record Loaded { ok: Bool, len: UnsignedWord }
+
+// A file's opening bytes read into `room`: all of it when it fits.
+function load(path: &Slice<UInt8>, room: &mutable Slice<UInt8>) -> Loaded
+    imports F = Files
+    effects { host_io, read(path), write(room) }
+{
+    let file = F.open_read(path)
+    if F.open_error(&file) != 0 {
+        F.close(file);
+        return Loaded { ok: false, len: 0 }
+    }
+    let mutable used: UnsignedWord = 0
+    let mutable ok = true
+    let mutable going = true
+    while going and used < room.len {
+        match F.read(&file, &mutable room[used..room.len]) {
+            Progress(got) => {
+                if got == 0 or got > room.len - used { going = false } else { used = used + got }
+            },
+            EndOfInput => { going = false },
+            Interrupted => {},
+            Failed(_) => {
+                ok = false
+                going = false
+            },
+        };
+    }
+    F.close(file);
+    Loaded { ok: ok, len: used }
+}
+
+// What was found out about one file, answered as fields: its kind, what it needs, its name
+// without the ending, its details and its text; and when it needs nothing more, its summary
+// and the names it mentions. The small fields are gathered in `reply` and written together;
+// what is left to write of them when this returns is `reply[0..result]`.
+function reply_read(name: &Slice<UInt8>, found: Read, body: &Slice<UInt8>, notes: &Slice<UInt8>,
+    room: &mutable Slice<UInt8>, reply: &mutable Slice<UInt8>, at: UnsignedWord) -> UnsignedWord
+    effects { host_io, read(name), read(body), read(notes), read(room), write(room), read(reply), write(reply) }
+{
+    let details = if found.details < notes.len { found.details } else { notes.len }
+    let len = whole_chars(body, if found.body < body.len { found.body } else { body.len })
+    let mutable used = kind_name(room, 0, found.kind)
+    let mutable w = put_field(reply, at, &room[0..room.len], 0, used)
+    used = put_number(room, 0, UnsignedWord(found.need))
+    w = put_field(reply, w, &room[0..room.len], 0, used)
+    used = put_stem(room, 0, name)
+    w = put_field(reply, w, &room[0..room.len], 0, used)
+    w = put_field(reply, w, notes, 0, details)
+    w = put_number(reply, w, len)
+    w = put_byte(reply, w, '\n')
+    answer_raw(&reply[0..w])
+    answer_raw(&body[0..len])
+    if found.need != 0 { return put_text(reply, 0, &"0\n0\n") }
+    used = summarize(name, found.kind, &notes[0..details], &body[0..len], room)
+    w = put_field(reply, 0, &room[0..room.len], 0, used)
+    used = 0
+    if found.kind == K_TEXT or found.kind == K_WEB { used = mentions(&body[0..len], room) }
+    put_field(reply, w, &room[0..room.len], 0, used)
+}
+
+// read: for each file its name, its path (ended by a zero byte; empty when the bytes are given
+// instead), and those bytes. Answered for each: whether it could be read, then `reply_read`.
+// The answers are gathered in `spare` between two files and written out a few megabytes at a
+// time.
+function serve_read(ask: &Slice<UInt8>, first: UnsignedWord, file: &mutable Slice<UInt8>, scratch: &mutable Slice<UInt8>,
+    spare: &mutable Slice<UInt8>, body: &mutable Slice<UInt8>, notes: &mutable Slice<UInt8>, room: &mutable Slice<UInt8>)
+    -> UInt8
+    effects {
+        host_io, read(ask), read(file), write(file), read(scratch), write(scratch), read(spare), write(spare),
+        read(body), write(body), read(notes), write(notes), read(room), write(room)
+    }
+{
+    let mutable at = first
+    let mutable kept: UnsignedWord = 0
+    while at < ask.len {
+        let name = field(ask, at)
+        let path = field(ask, name.stop)
+        let given = field(ask, path.stop)
+        if name.ok == false or path.ok == false or given.ok == false { return 65 }
+        at = given.stop
+        // what the last files said is written out before `spare` is lent to the reading of this one
+        answer_raw(&spare[0..kept])
+        kept = 0
+        let mutable found = Read { kind: K_NONE, need: 0, details: 0, body: 0 }
+        if path.stop > path.at {
+            let loaded = load(&ask[path.at..path.stop], file)
+            if loaded.ok {
+                found = read_bytes(&ask[name.at..name.stop], &file[0..loaded.len], loaded.len == file.len,
+                    scratch, spare, body, notes)
+            }
+        } else {
+            found = read_bytes(&ask[name.at..name.stop], &ask[given.at..given.stop], false, scratch, spare, body, notes)
+        }
+        if found.kind == K_NONE { kept = put_text(spare, 0, &"1\n0") } else {
+            kept = put_text(spare, 0, &"1\n1")
+            kept = reply_read(&ask[name.at..name.stop], found, &body[0..body.len], &notes[0..notes.len], room, spare, kept)
+        }
+    }
+    answer_raw(&spare[0..kept])
+    0
+}
+
+// settle: for each file its name, the kind it was taken for, the details and text the bytes
+// gave, the details and text another program gave, what `file` said, and what the user's own
+// summarizer said. Answered for each: its kind, its summary, its text.
+function serve_settle(ask: &Slice<UInt8>, first: UnsignedWord, body: &mutable Slice<UInt8>, notes: &mutable Slice<UInt8>,
+    room: &mutable Slice<UInt8>) -> UInt8
+    effects { host_io, read(ask), read(body), write(body), read(notes), write(notes), read(room), write(room) }
+{
+    let mutable at = first
+    while at < ask.len {
+        let name = field(ask, at)
+        let kind = field(ask, name.stop)
+        let details = field(ask, kind.stop)
+        let text = field(ask, details.stop)
+        let tool_details = field(ask, text.stop)
+        let tool_body = field(ask, tool_details.stop)
+        let file_says = field(ask, tool_body.stop)
+        let hook = field(ask, file_says.stop)
+        if name.ok == false or kind.ok == false or details.ok == false or text.ok == false or tool_details.ok == false
+            or tool_body.ok == false or file_says.ok == false or hook.ok == false { return 65 }
+        at = hook.stop
+        let found = settle(ask, name.stop, body, notes)
+        let mutable w = kind_name(room, 0, found.kind)
+        answer(&room[0..w])
+        w = summarize(&ask[name.at..name.stop], found.kind, &notes[0..found.details], &body[0..found.body], room)
+        answer(&room[0..w])
+        answer(&body[0..found.body])
+    }
+    0
+}
+
+// match: how many lines to show for each text at most (0: all), how many words were searched
+// for, the words, and then for each text its summary and its body. Answered for each text:
+// its matches (place, line number, line) and then an empty field.
+function serve_match(ask: &Slice<UInt8>, first: UnsignedWord, out: &mutable Slice<UInt8>) -> UInt8
+    effects { host_io, read(ask), read(out), write(out) }
+{
+    let most_field = field(ask, first)
+    let count_field = field(ask, most_field.stop)
+    if most_field.ok == false or count_field.ok == false { return 65 }
+    let most = count(ask, most_field)
+    let asked = count(ask, count_field)
+    let mutable letters: [UInt8; 4096] = [0; 4096]
+    let mutable ends: [UnsignedWord; 32] = [0; 32]
+    let mutable used: UnsignedWord = 0
+    let mutable terms: UnsignedWord = 0
+    let mutable at = count_field.stop
+    let mutable i: UnsignedWord = 0
+    while i < asked {
+        let term = field(ask, at)
+        if term.ok == false { return 65 }
+        at = term.stop
+        if terms < 32 and term.stop - term.at <= letters.len - used {
+            let mutable r = term.at
+            while r < term.stop {
+                letters[used] = lower(ask[r])
+                used = used + 1
+                r = r + 1
+            }
+            ends[terms] = used
+            terms = terms + 1
+        }
+        i = i + 1
+    }
+    while at < ask.len {
+        let summary = field(ask, at)
+        let text = field(ask, summary.stop)
+        if summary.ok == false or text.ok == false { return 65 }
+        at = text.stop
+        let mutable found = Matched { count: 0, len: 0 }
+        found = matches(&ask[summary.at..summary.stop], &"summary", &letters, &ends, terms, most, out, found)
+        found = matches(&ask[text.at..text.stop], &"body", &letters, &ends, terms, most, out, found)
+        found.len = put_text(out, found.len, &"0\n")
+        answer_raw(&out[0..found.len])
+    }
+    0
+}
+
+function main() -> UInt8 imports M = Memory effects { host_io } {
+    let size = asked_size()
+    if size == 0 { return 65 }
+    let mutable ask = M.reserve(size)
+    defer M.release(ask)
+    if ask.len != size or read_asked(&mutable ask) != size { return 65 }
+    let what = field(&ask, 0)
+    if what.ok == false { return 65 }
+    let mutable spare = M.reserve(HEAD)
+    defer M.release(spare)
+    if spare.len != HEAD { return 70 }
+    if named(&ask, what, &"match") { return serve_match(&ask, what.stop, &mutable spare) }
+    let mutable body = M.reserve(MAX_BODY)
+    defer M.release(body)
+    let mutable notes = M.reserve(1048576)
+    defer M.release(notes)
+    let mutable room = M.reserve(1048576)
+    defer M.release(room)
+    if body.len != MAX_BODY or notes.len != 1048576 or room.len != 1048576 { return 70 }
+    if named(&ask, what, &"settle") { return serve_settle(&ask, what.stop, &mutable body, &mutable notes, &mutable room) }
+    if named(&ask, what, &"read") == false { return 64 }
+    let mutable file = M.reserve(HEAD)
+    defer M.release(file)
+    let mutable scratch = M.reserve(HEAD)
+    defer M.release(scratch)
+    if file.len != HEAD or scratch.len != HEAD { return 70 }
+    serve_read(&ask, what.stop, &mutable file, &mutable scratch, &mutable spare, &mutable body, &mutable notes, &mutable room)
+}

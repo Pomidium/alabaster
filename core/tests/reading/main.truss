@@ -1,0 +1,100 @@
+// What the core makes of a few files, run on every `truss test`. The number the program ends
+// with is the check that failed; none is zero.
+
+function same(have: &Slice<UInt8>, len: UnsignedWord, want: &Slice<UInt8>) -> Bool
+    effects { read(have), read(want) }
+{
+    len == want.len and is_at(have, 0, want, false)
+}
+
+function check_text() -> UInt8 {
+    let mutable scratch: [UInt8; 512] = [0; 512]
+    let mutable spare: [UInt8; 512] = [0; 512]
+    let mutable body: [UInt8; 512] = [0; 512]
+    let mutable notes: [UInt8; 512] = [0; 512]
+    let mutable room: [UInt8; 512] = [0; 512]
+
+    // text keeps its words, its lines ended one way; what it mentions is found
+    let note = "# Plan\r\nalpha [[Other Note|shown]] and [[sub/Chart.PNG#top]]\rlast"
+    let text = read_bytes(&"plan.md", &note, false, &mutable scratch, &mutable spare, &mutable body, &mutable notes)
+    if text.kind != K_TEXT or text.need != 0 { return 1 }
+    if same(&body, text.body, &"# Plan\nalpha [[Other Note|shown]] and [[sub/Chart.PNG#top]]\nlast") == false { return 2 }
+    let named = mentions(&body[0..text.body], &mutable room)
+    if same(&room, named, &"other note\nchart.png\n") == false { return 3 }
+    let said = summarize(&"plan.md", text.kind, &notes[0..text.details], &body[0..text.body], &mutable room)
+    if find(&room, 0, said, &"plan.md: text, 3 lines, 8 words\nheadings: Plan\nbegins: # Plan alpha", false) != 0 { return 4 }
+
+    // a page keeps its words and loses its tags and scripts
+    let page = "<!DOCTYPE html><html><head><title>T &amp; U</title><script>var a = '<p>';</script></head><body><p>Hi   there</p><p>bye&#33;</p></body></html>"
+    let web = read_bytes(&"x.dat", &page, false, &mutable scratch, &mutable spare, &mutable body, &mutable notes)
+    if web.kind != K_WEB { return 5 }
+    if same(&body, web.body, &"T & U\nHi there\nbye!") == false { return 6 }
+    if same(&notes, web.details, &"title: T & U") == false { return 7 }
+
+    // what is not text is searched for the words that can be read in it
+    let blob = "\0\0\0abc\0EMBEDDED_MARKER\0\0xy\0"
+    let binary = read_bytes(&"blob.bin", &blob, false, &mutable scratch, &mutable spare, &mutable body, &mutable notes)
+    if binary.kind != K_BINARY or binary.need != NEED_FILE { return 8 }
+    if same(&body, binary.body, &"EMBEDDED_MARKER") == false { return 9 }
+
+    // an empty file is said to be empty
+    let empty = read_bytes(&"nothing", &"", false, &mutable scratch, &mutable spare, &mutable body, &mutable notes)
+    if empty.kind != K_EMPTY or empty.body != 0 { return 10 }
+
+    // a picture is known by its opening, and its size read from it
+    let mutable png: [UInt8; 32] = [0; 32]
+    png[0] = 137
+    put_text(&mutable png, 1, &"PNG\r\n");
+    png[6] = 26
+    png[7] = 10
+    png[19] = 40
+    png[23] = 30
+    let picture = read_bytes(&"shot", &png, false, &mutable scratch, &mutable spare, &mutable body, &mutable notes)
+    if picture.kind != K_IMAGE or picture.need != NEED_IMAGE { return 11 }
+    if same(&notes, picture.details, &"40x30") == false { return 12 }
+
+    // Latin text that is not UTF-8 is still text
+    let mutable latin: [UInt8; 5] = ['c', 'a', 'f', 233, '\n']
+    let old = read_bytes(&"old.txt", &latin, false, &mutable scratch, &mutable spare, &mutable body, &mutable notes)
+    if old.kind != K_TEXT or old.body != 6 or body[3] != 195 or body[4] != 169 { return 13 }
+    0
+}
+
+function check_rest() -> UInt8 {
+    let mutable room: [UInt8; 512] = [0; 512]
+
+    // a name without its ending, in small letters of any alphabet
+    let mutable used = put_stem(&mutable room, 0, &"Archive.TAR.gz")
+    if same(&room, used, &"archive.tar") == false { return 20 }
+    used = put_stem(&mutable room, 0, &".hidden")
+    if same(&room, used, &".hidden") == false { return 21 }
+    used = put_lower(&mutable room, 0, &"ÉCOLE", 0, 6)
+    if same(&room, used, &"école") == false { return 22 }
+
+    // text is tidied to one space between words and no empty line
+    used = put_text(&mutable room, 0, &"  a \t b  \n\n\n  c  \n")
+    used = tidy(&mutable room, 0, used)
+    if same(&room, used, &"a b\nc") == false { return 23 }
+
+    // what another program could not read is not called what it was taken for
+    if settled_kind(K_MEDIA, false, false, false) != K_BINARY or settled_kind(K_MEDIA, true, false, false) != K_MEDIA { return 24 }
+    if settled_kind(K_DOCUMENT, false, false, false) != K_BINARY or settled_kind(K_DOCUMENT, false, false, true) != K_DOCUMENT { return 25 }
+    if settled_kind(K_PDF, false, false, false) != K_PDF { return 26 }
+
+    // the lines where a searched word stands, whatever its case, and no more than asked
+    let letters = "shipok"
+    let ends: [UnsignedWord; 2] = [4, 6]
+    let text = "one\ntwo SHIP it\nthree\nOK four\nship five"
+    let two = matches(&text, &"body", &letters, &ends, 2, 2, &mutable room, Matched { count: 0, len: 0 })
+    if two.count != 2 { return 27 }
+    if same(&room, two.len, &"4\nbody1\n211\ntwo SHIP it4\nbody1\n47\nOK four") == false { return 28 }
+    let all = matches(&text, &"body", &letters, &ends, 2, 0, &mutable room, Matched { count: 0, len: 0 })
+    if all.count != 3 { return 29 }
+    0
+}
+
+function main() -> UInt8 {
+    let first = check_text()
+    if first != 0 { return first }
+    check_rest()
+}

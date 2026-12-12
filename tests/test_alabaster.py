@@ -64,6 +64,13 @@ class Brain(unittest.TestCase):
         self.assertEqual(self.names("100%"), ["odd.txt"])              # signs mean themselves
         self.assertEqual(self.names("file_n"), ["odd.txt"])
         self.assertEqual(self.names("fileXn"), [])
+        self.path("old.txt", "first line\r\nthe second line here\rthird")
+        self.run_cli("add", self.dir)
+        self.assertEqual(self.names("second line here"), ["old.txt"])        # a quoted phrase is one term
+        self.assertEqual(self.names("here second"), [])
+        where = self.run_cli("search", "SECOND")[0]["matches"][-1]       # lines count the same however they end
+        self.assertEqual((where["line"], where["text"]), (2, "the second line here"))
+        self.assertEqual(self.run_cli("show", "old.txt", "--lines", "2-3")["body"], "2  the second line here\n3  third")
         hit = self.run_cli("search", "photosynthesis")[0]
         self.assertIn({"in": "body", "line": 2}, [{"in": m["in"], "line": m["line"]} for m in hit["matches"]])
 
@@ -77,6 +84,10 @@ class Brain(unittest.TestCase):
         self.path("paper.pdf", pdf("Thermodynamics of sourdough"))
         self.path("empty.dat", b"")
         self.run_cli("add", self.dir)
+        self.path("page.html", "<html><body><script>var hidden = 1</script><p>Visible &amp; plain</p></body></html>")
+        self.run_cli("add", self.dir)
+        self.assertEqual(self.names("Visible & plain"), ["page.html"])
+        self.assertEqual(self.names("hidden"), [])
         self.assertEqual(self.names("zeppelin"), ["memo.docx"])
         self.assertEqual(self.names("EMBEDDED_MARKER"), ["blob.bin"])
         self.assertEqual(self.names("sourdough"), ["paper.pdf"])

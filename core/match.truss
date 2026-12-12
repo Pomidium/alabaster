@@ -1,0 +1,75 @@
+// Match: where in a text the words that were searched for stand.
+
+// One field of an answer written into a room instead of straight out.
+function put_field(out: &mutable Slice<UInt8>, at: UnsignedWord, source: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord)
+    -> UnsignedWord
+    effects { write(out), read(source) }
+{
+    let mutable w = put_number(out, at, hi - lo)
+    w = put_byte(out, w, '\n')
+    put(out, w, source, lo, hi)
+}
+
+// Where the first of the words stands in `text[lo..hi]`; `hi` when none does. The words are
+// given in small letters, one after another in `letters`, `ends[i]` being where the i-th one
+// ends; letters match whatever their case.
+function first_term(text: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord, letters: &Slice<UInt8>,
+    ends: &Slice<UnsignedWord>, count: UnsignedWord) -> UnsignedWord
+    effects { read(text), read(letters), read(ends) }
+{
+    let mutable best = hi
+    let mutable start: UnsignedWord = 0
+    let mutable i: UnsignedWord = 0
+    while i < count and i < ends.len {
+        let end = ends[i]
+        if end > start and end <= letters.len {
+            let at = find(text, lo, best, &letters[start..end], true)
+            if at < best { best = at }
+        }
+        start = end
+        i = i + 1
+    }
+    best
+}
+
+// The lines of `text` that hold one of the words, written to `out` as three fields each: the
+// `place` (summary or body), the number of the line, and the line cut to what stands around
+// the word. No more than `most` of them (none means all), and none that would not fit.
+record Matched { count: UnsignedWord, len: UnsignedWord }
+
+function matches(text: &Slice<UInt8>, place: &Slice<UInt8>, letters: &Slice<UInt8>, ends: &Slice<UnsignedWord>,
+    count: UnsignedWord, most: UnsignedWord, out: &mutable Slice<UInt8>, so_far: Matched) -> Matched
+    effects { read(text), read(place), read(letters), read(ends), write(out) }
+{
+    let mutable found = so_far.count
+    let mutable w = so_far.len
+    let mutable line: UnsignedWord = 0
+    let mutable number: UnsignedWord = 1
+    while line < text.len and (most == 0 or found < most) {
+        let end = find(text, line, text.len, &"\n", false)
+        let at = first_term(text, line, end, letters, ends, count)
+        if at < end and out.len - w > 400 {
+            let mutable lo = if at - line > 70 { at - 70 } else { line }
+            let mutable hi = if end - at > 110 { at + 110 } else { end }
+            while lo < at and text[lo] >= 128 and text[lo] < 192 { lo = lo + 1 }
+            while hi < end and text[hi] >= 128 and text[hi] < 192 { hi = hi + 1 }
+            let before = lo > line
+            let after = hi < end
+            lo = trim_lo(text, lo, hi)
+            hi = trim_hi(text, lo, hi)
+            let mutable digits: [UInt8; 24] = [0; 24]
+            let length = put_number(&mutable digits, 0, number)
+            w = put_field(out, w, place, 0, place.len)
+            w = put_field(out, w, &digits, 0, length)
+            w = put_number(out, w, hi - lo + (if before { 3 } else { 0 }) + (if after { 3 } else { 0 }))
+            w = put_byte(out, w, '\n')
+            if before { w = put_text(out, w, &"…") }
+            w = put(out, w, text, lo, hi)
+            if after { w = put_text(out, w, &"…") }
+            found = found + 1
+        }
+        line = end + 1
+        number = number + 1
+    }
+    Matched { count: found, len: w }
+}

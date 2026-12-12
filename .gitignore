@@ -1,5 +1,6 @@
 alabaster.db*
 __pycache__/
-*.egg-info/
-build/
-dist/
+core/build/
+core/packages/
+core/tests/*/build/
+core/tests/*/packages/

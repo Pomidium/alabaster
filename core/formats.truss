@@ -1,0 +1,541 @@
+// Formats: what can be read out of the kinds of file that are not plain text.
+
+// What a file was found to be, as a number (`kind_name` in summary.truss gives the word).
+const K_NONE: UInt8 = 0
+const K_TEXT: UInt8 = 1
+const K_DOCUMENT: UInt8 = 2
+const K_PDF: UInt8 = 3
+const K_IMAGE: UInt8 = 4
+const K_MEDIA: UInt8 = 5
+const K_ARCHIVE: UInt8 = 6
+const K_DATABASE: UInt8 = 7
+const K_WEB: UInt8 = 8
+const K_BINARY: UInt8 = 9
+const K_EMPTY: UInt8 = 10
+
+// What was read out of a file: its kind (K_NONE: not the format that was tried), how much of
+// the notes room its details take, and how much of the body room its text.
+record Reading { kind: UInt8, details: UnsignedWord, body: UnsignedWord }
+
+// ------------------------------------------------------------------ zip and what is built on it
+
+// Where the list of members of a zip file is: `data[at..end]`.
+record ZipList { ok: Bool, at: UnsignedWord, end: UnsignedWord }
+
+// One member, as the list has it: its name is `data[name..name_end]`, `packed` bytes of it are
+// stored after the header at `header`, by `method` (0: as they are, 8: deflated), and the
+// member after it in the list is at `next`.
+record Member {
+    ok: Bool, name: UnsignedWord, name_end: UnsignedWord, method: UnsignedWord, packed: UnsignedWord,
+    header: UnsignedWord, next: UnsignedWord,
+}
+
+// The list is found from the record that closes the file. Read forgivingly: what a zip file
+// says twice is taken from the list alone, as the usual readers do.
+function zip_open(data: &Slice<UInt8>) -> ZipList
+    effects { read(data) }
+    ensures (if result.ok { result.at <= result.end and result.end <= data.len } else { true })
+{
+    let none = ZipList { ok: false, at: 0, end: 0 }
+    if data.len < 22 { return none }
+    let mutable at = data.len - 22
+    let mutable tried: UnsignedWord = 0
+    while tried <= 65535 {
+        if data[at] == 'P' and data[at + 1] == 'K' and data[at + 2] == 5 and data[at + 3] == 6 {
+            let size = number32(data, at + 12, true)
+            let start = number32(data, at + 16, true)
+            if start <= at and size <= at - start { return ZipList { ok: true, at: start, end: start + size } }
+        }
+        if at == 0 { return none }
+        at = at - 1
+        tried = tried + 1
+    }
+    none
+}
+
+function zip_next(data: &Slice<UInt8>, at: UnsignedWord, end: UnsignedWord) -> Member
+    effects { read(data) }
+    ensures (if result.ok { result.name <= result.name_end and result.name_end <= result.next and result.next <= end and at < result.next } else { true })
+{
+    let none = Member { ok: false, name: 0, name_end: 0, method: 0, packed: 0, header: 0, next: 0 }
+    if end > data.len or at > end or end - at < 46 { return none }
+    if data[at] != 'P' or data[at + 1] != 'K' or data[at + 2] != 1 or data[at + 3] != 2 { return none }
+    let name = at + 46
+    let name_end = name + number16(data, at + 28, true)
+    let next = name_end + number16(data, at + 30, true) + number16(data, at + 32, true)
+    if next > end { return none }
+    Member {
+        ok: true, name: name, name_end: name_end, method: number16(data, at + 10, true),
+        packed: number32(data, at + 20, true), header: number32(data, at + 42, true), next: next,
+    }
+}
+
+// The member of a zip file that has this name.
+function zip_find(data: &Slice<UInt8>, name: &Slice<UInt8>) -> Member
+    effects { read(data), read(name) }
+{
+    let list = zip_open(data)
+    let mutable at = list.at
+    while list.ok and at < list.end {
+        let member = zip_next(data, at, list.end)
+        if member.ok == false { return member }
+        if member.name_end - member.name == name.len and is_at(data, member.name, name, false) { return member }
+        at = member.next
+    }
+    Member { ok: false, name: 0, name_end: 0, method: 0, packed: 0, header: 0, next: 0 }
+}
+
+// A member unpacked into `room`; how long it is, nothing when it is absent, broken, or larger
+// than the room.
+function zip_unpack(data: &Slice<UInt8>, member: Member, room: &mutable Slice<UInt8>) -> UnsignedWord
+    imports D = Deflate
+    effects { read(data), read(room), write(room) }
+    ensures result <= room.len
+{
+    let header = member.header
+    if member.ok == false or header > data.len or data.len - header < 30 { return 0 }
+    if data[header] != 'P' or data[header + 1] != 'K' or data[header + 2] != 3 or data[header + 3] != 4 { return 0 }
+    let start = header + 30 + number16(data, header + 26, true) + number16(data, header + 28, true)
+    if start > data.len or member.packed > data.len - start { return 0 }
+    if member.method == 0 {
+        if member.packed > room.len { return 0 }
+        let copied = put(room, 0, data, start, start + member.packed)
+        return if copied <= room.len { copied } else { 0 }
+    }
+    if member.method != 8 { return 0 }
+    match D.inflate(&data[start..start + member.packed], room) {
+        DeflateDecoded(extent) => extent.written,
+        DeflateInputEnd(_) => 0,
+        DeflateMalformed(_) => 0,
+        DeflateOutputLimit(_) => 0,
+    }
+}
+
+function zip_member(data: &Slice<UInt8>, name: &Slice<UInt8>, room: &mutable Slice<UInt8>) -> UnsignedWord
+    effects { read(data), read(name), read(room), write(room) }
+    ensures result <= room.len
+{
+    zip_unpack(data, zip_find(data, name), room)
+}
+
+// The number in a name such as `ppt/slides/slide12.xml`; nothing when the name is not one.
+function slide_number(data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord) -> UnsignedWord
+    effects { read(data) }
+{
+    if hi > data.len or hi - lo < 21 or hi - lo > 26 { return 0 }
+    if is_at(data, lo, &"ppt/slides/slide", false) == false or is_at(data, hi - 4, &".xml", false) == false { return 0 }
+    let mutable value: UnsignedWord = 0
+    let mutable at = lo + 16
+    while at < hi - 4 {
+        if is_digit(data[at]) == false { return 0 }
+        value = value * 10 + UnsignedWord(data[at] - '0')
+        at = at + 1
+    }
+    value
+}
+
+// What a zip file holds, from one walk through its list of members.
+record Survey {
+    ok: Bool, entries: UnsignedWord, word: Bool, book: Bool, content: Bool, mimetype: Bool,
+    container: Bool, slides: UnsignedWord, last_slide: UnsignedWord, pages: UnsignedWord,
+}
+
+function zip_survey(data: &Slice<UInt8>) -> Survey
+    effects { read(data) }
+{
+    let mutable seen = Survey {
+        ok: false, entries: 0, word: false, book: false, content: false, mimetype: false,
+        container: false, slides: 0, last_slide: 0, pages: 0,
+    }
+    let list = zip_open(data)
+    if list.ok == false { return seen }
+    let mutable at = list.at
+    while at < list.end {
+        let member = zip_next(data, at, list.end)
+        if member.ok == false { return seen }
+        let lo = member.name
+        let hi = member.name_end
+        let size = hi - lo
+        seen.entries = seen.entries + 1
+        if size == 17 and is_at(data, lo, &"word/document.xml", false) { seen.word = true }
+        if size == 15 and is_at(data, lo, &"xl/workbook.xml", false) { seen.book = true }
+        if size == 11 and is_at(data, lo, &"content.xml", false) { seen.content = true }
+        if size == 8 and is_at(data, lo, &"mimetype", false) { seen.mimetype = true }
+        if size == 22 and is_at(data, lo, &"META-INF/container.xml", false) { seen.container = true }
+        if ends_with_one_of(data, lo, hi, &".xhtml|.html|.htm|") { seen.pages = seen.pages + 1 }
+        let slide = slide_number(data, lo, hi)
+        if slide > 0 {
+            seen.slides = seen.slides + 1
+            if slide > seen.last_slide { seen.last_slide = slide }
+        }
+        at = member.next
+    }
+    seen.ok = true
+    seen
+}
+
+// The names of every member, one a line; or, with `pages`, the words of every member that is
+// a page of a book.
+function zip_each(data: &Slice<UInt8>, pages: Bool, scratch: &mutable Slice<UInt8>, out: &mutable Slice<UInt8>)
+    -> UnsignedWord
+    effects { read(data), read(scratch), write(scratch), write(out) }
+{
+    let mutable w: UnsignedWord = 0
+    let list = zip_open(data)
+    let mutable at = list.at
+    while list.ok and at < list.end {
+        let member = zip_next(data, at, list.end)
+        if member.ok == false { return w }
+        if pages == false {
+            w = put(out, w, data, member.name, member.name_end)
+            w = put_byte(out, w, '\n')
+        } else if ends_with_one_of(data, member.name, member.name_end, &".xhtml|.html|.htm|") {
+            let size = zip_unpack(data, member, scratch)
+            w = strip_tags(&scratch[0..size], 0, size, &"p|h1|h2|h3|h4|div|li|title|", out, w)
+            w = put_byte(out, w, '\n')
+        }
+        at = member.next
+    }
+    w
+}
+
+// The names of the sheets of a workbook, from its `xl/workbook.xml`, with commas between.
+function sheet_names(book: &Slice<UInt8>, out: &mutable Slice<UInt8>, at: UnsignedWord) -> UnsignedWord
+    effects { read(book), write(out) }
+{
+    let mutable w = at
+    let mutable cursor: UnsignedWord = 0
+    let mutable first = true
+    while cursor < book.len {
+        let tag = find(book, cursor, book.len, &"<sheet ", false)
+        if tag >= book.len { return w }
+        let close = find(book, tag, book.len, &">", false)
+        let name = find(book, tag, close, &" name=\"", false)
+        if name < close {
+            let end = find(book, name + 7, close, &"\"", false)
+            if first == false { w = put_text(out, w, &", ") }
+            w = strip_tags(book, name + 7, end, &"", out, w)
+            first = false
+        }
+        cursor = close
+    }
+    w
+}
+
+// A zip file read as what it is: a Word, PowerPoint, Excel or OpenDocument file, a book, or
+// failing those an archive, whose list of members is its text.
+function read_zip(data: &Slice<UInt8>, scratch: &mutable Slice<UInt8>, body: &mutable Slice<UInt8>,
+    notes: &mutable Slice<UInt8>) -> Reading
+    effects { read(data), read(scratch), write(scratch), read(body), write(body), write(notes) }
+{
+    let none = Reading { kind: K_NONE, details: 0, body: 0 }
+    let seen = zip_survey(data)
+    if seen.ok == false { return none }
+    if seen.word {
+        let size = zip_member(data, &"word/document.xml", scratch)
+        if size == 0 { return none }
+        let len = strip_tags(&scratch[0..size], 0, size, &"w:p|", body, 0)
+        return Reading { kind: K_DOCUMENT, details: put_text(notes, 0, &"Word document"), body: tidy(body, 0, len) }
+    }
+    if seen.slides > 0 {
+        let mutable name: [UInt8; 32] = [0; 32]
+        let mutable len: UnsignedWord = 0
+        let mutable shown: UnsignedWord = 0
+        let mutable number: UnsignedWord = 1
+        while number <= seen.last_slide and number < 100000 {
+            let mutable end = put_text(&mutable name, 0, &"ppt/slides/slide")
+            end = put_number(&mutable name, end, number)
+            end = put_text(&mutable name, end, &".xml")
+            let size = zip_member(data, &name[0..end], scratch)
+            if size > 0 {
+                shown = shown + 1
+                len = put_text(body, len, &"[slide ")
+                len = put_number(body, len, shown)
+                len = put_text(body, len, &"]\n")
+                len = strip_tags(&scratch[0..size], 0, size, &"a:p|", body, len)
+                len = put_byte(body, len, '\n')
+            }
+            number = number + 1
+        }
+        let mutable details = put_text(notes, 0, &"PowerPoint, ")
+        details = put_number(notes, details, seen.slides)
+        details = put_text(notes, details, &" slides")
+        return Reading { kind: K_DOCUMENT, details: details, body: tidy(body, 0, len) }
+    }
+    if seen.book {
+        let size = zip_member(data, &"xl/workbook.xml", scratch)
+        let mutable details = put_text(notes, 0, &"Excel workbook, sheets: ")
+        details = sheet_names(&scratch[0..size], notes, details)
+        let cells = zip_member(data, &"xl/sharedStrings.xml", scratch)
+        let len = strip_tags(&scratch[0..cells], 0, cells, &"si|", body, 0)
+        return Reading { kind: K_DOCUMENT, details: details, body: tidy(body, 0, len) }
+    }
+    if seen.content and seen.mimetype {
+        let size = zip_member(data, &"content.xml", scratch)
+        if size == 0 { return none }
+        let len = strip_tags(&scratch[0..size], 0, size, &"text:p|text:h|", body, 0)
+        return Reading { kind: K_DOCUMENT, details: put_text(notes, 0, &"OpenDocument file"), body: tidy(body, 0, len) }
+    }
+    if seen.container and seen.pages > 0 {
+        let len = zip_each(data, true, scratch, body)
+        let mutable details = put_text(notes, 0, &"EPUB book, ")
+        details = put_number(notes, details, seen.pages)
+        details = put_text(notes, details, &" sections")
+        return Reading { kind: K_DOCUMENT, details: details, body: tidy(body, 0, len) }
+    }
+    let len = zip_each(data, false, scratch, body)
+    let mutable details = put_text(notes, 0, &"zip archive, ")
+    details = put_number(notes, details, seen.entries)
+    details = put_text(notes, details, &" entries")
+    Reading { kind: K_ARCHIVE, details: details, body: tidy(body, 0, len) }
+}
+
+// ------------------------------------------------------------------------------ tar and gzip
+
+function is_tar(data: &Slice<UInt8>) -> Bool
+    effects { read(data) }
+{
+    is_at(data, 257, &"ustar", false)
+}
+
+// How many members a tar archive has; their names are written to `out`, one a line.
+record Listing { entries: UnsignedWord, len: UnsignedWord }
+
+function tar_names(data: &Slice<UInt8>, out: &mutable Slice<UInt8>) -> Listing
+    effects { read(data), write(out) }
+{
+    let mutable at: UnsignedWord = 0
+    let mutable w: UnsignedWord = 0
+    let mutable entries: UnsignedWord = 0
+    while data.len >= 512 and at <= data.len - 512 and data[at] != 0 {
+        let mutable size: UnsignedWord = 0
+        let mutable digit = at + 124
+        while digit < at + 135 and data[digit] >= '0' and data[digit] <= '7' {
+            size = size * 8 + UnsignedWord(data[digit] - '0')
+            digit = digit + 1
+        }
+        let flag = data[at + 156]
+        if flag != 'x' and flag != 'g' and flag != 'L' and flag != 'K' {
+            let mutable end = at + 345
+            while end < at + 500 and data[end] != 0 { end = end + 1 }
+            if end > at + 345 {
+                w = put(out, w, data, at + 345, end)
+                w = put_byte(out, w, '/')
+            }
+            end = at
+            while end < at + 100 and data[end] != 0 { end = end + 1 }
+            w = put(out, w, data, at, end)
+            w = put_byte(out, w, '\n')
+            entries = entries + 1
+        }
+        let blocks = (size + 511) / 512
+        if blocks > (data.len - at) / 512 { return Listing { entries: entries, len: w } }
+        at = at + 512 + blocks * 512
+    }
+    Listing { entries: entries, len: w }
+}
+
+function tar_reading(data: &Slice<UInt8>, body: &mutable Slice<UInt8>, notes: &mutable Slice<UInt8>) -> Reading
+    effects { read(data), read(body), write(body), write(notes) }
+{
+    let listed = tar_names(data, body)
+    let mutable details = put_text(notes, 0, &"tar archive, ")
+    details = put_number(notes, details, listed.entries)
+    details = put_text(notes, details, &" entries")
+    Reading { kind: K_ARCHIVE, details: details, body: tidy(body, 0, listed.len) }
+}
+
+// A gzip file read as what is inside it: a tar archive, text, or neither.
+function read_gzip(data: &Slice<UInt8>, scratch: &mutable Slice<UInt8>, spare: &mutable Slice<UInt8>,
+    body: &mutable Slice<UInt8>, notes: &mutable Slice<UInt8>) -> Reading
+    imports G = Gzip
+    effects { read(data), read(scratch), write(scratch), read(spare), write(spare), read(body), write(body), write(notes) }
+{
+    let none = Reading { kind: K_NONE, details: 0, body: 0 }
+    let size = match G.read_member(data, 65536, scratch, spare) {
+        GzipMember(extent) => extent.written,
+        GzipInputEnd => { return none },
+        GzipHeaderLimit => { return none },
+        GzipBadHeader => { return none },
+        GzipBadHeaderChecksum => { return none },
+        GzipBadDeflate => { return none },
+        GzipOutputLimit => { return none },
+        GzipBadChecksum => { return none },
+        GzipBadSize => { return none },
+    }
+    if size > spare.len { return none }
+    if is_tar(&spare[0..size]) { return tar_reading(&spare[0..size], body, notes) }
+    let inner = as_text(&spare[0..size], false, body)
+    if inner.ok {
+        return Reading { kind: K_TEXT, details: put_text(notes, 0, &"gzip of text"), body: inner.len }
+    }
+    Reading {
+        kind: K_BINARY, details: put_text(notes, 0, &"gzip of data that is not text"),
+        body: strings(&spare[0..size], body, 0),
+    }
+}
+
+// -------------------------------------------------------------------------------------- pdf
+
+// The text shown by one stream of a PDF page: what stands in brackets between BT and ET.
+function pdf_blocks(stream: &Slice<UInt8>, out: &mutable Slice<UInt8>, at: UnsignedWord) -> UnsignedWord
+    imports U = Utf8
+    effects { read(stream), write(out) }
+{
+    let mutable w = at
+    let mutable cursor: UnsignedWord = 0
+    while cursor < stream.len and w < out.len {
+        let begin = find(stream, cursor, stream.len, &"BT", false)
+        if begin >= stream.len { return w }
+        let end = find(stream, begin + 2, stream.len, &"ET", false)
+        if end >= stream.len { return w }
+        let line = w
+        let mutable i = begin + 2
+        while i < end {
+            if stream[i] == '(' {
+                let mutable j = i + 1
+                let mutable closed = false
+                let mutable going = true
+                while going and j < end {
+                    if stream[j] == 92 { j = j + 2 } else if stream[j] == ')' {
+                        closed = true
+                        going = false
+                    } else if stream[j] == '(' { going = false } else { j = j + 1 }
+                }
+                if closed {
+                    let mutable k = i + 1
+                    while k < j {
+                        let mutable byte = stream[k]
+                        if byte == 92 and k + 1 < j and (stream[k + 1] == '(' or stream[k + 1] == ')' or stream[k + 1] == 92) {
+                            k = k + 1
+                            byte = stream[k]
+                        }
+                        if byte < 32 and byte != '\t' { byte = ' ' }
+                        w = put_scalar(out, w, UInt32(byte))
+                        k = k + 1
+                    }
+                    i = j + 1
+                } else {
+                    i = if j > i + 1 { j } else { i + 1 }
+                }
+            } else {
+                i = i + 1
+            }
+        }
+        if w > line { w = put_byte(out, w, '\n') }
+        cursor = end + 2
+    }
+    w
+}
+
+// The text of a simple PDF, found without any other program: good enough to search. Nothing
+// when what comes out does not read as words.
+function pdf_words(data: &Slice<UInt8>, scratch: &mutable Slice<UInt8>, out: &mutable Slice<UInt8>) -> UnsignedWord
+    imports Zl = Zlib
+    effects { read(data), read(scratch), write(scratch), read(out), write(out) }
+{
+    let mutable w: UnsignedWord = 0
+    let mutable cursor: UnsignedWord = 0
+    while cursor < data.len and w < out.len {
+        let word = find(data, cursor, data.len, &"stream", false)
+        if word >= data.len { cursor = data.len } else {
+            let mutable begin = word + 6
+            if begin < data.len and data[begin] == '\r' { begin = begin + 1 }
+            if begin >= data.len or data[begin] != '\n' or (word >= 3 and is_at(data, word - 3, &"end", false)) {
+                cursor = word + 6
+            } else {
+                begin = begin + 1
+                let end = find(data, begin, data.len, &"endstream", false)
+                if end >= data.len { cursor = data.len } else {
+                    let unpacked = match Zl.decode(&data[begin..end], scratch) {
+                        ZlibDecoded(extent) => extent.written,
+                        ZlibInputEnd(_) => 0,
+                        ZlibMalformed(_) => 0,
+                        ZlibOutputLimit(_) => 0,
+                        ZlibChecksumMismatch(written) => written,
+                        ZlibDictionary(_) => 0,
+                    }
+                    if unpacked > 0 and unpacked <= scratch.len {
+                        w = pdf_blocks(&scratch[0..unpacked], out, w)
+                    } else {
+                        w = pdf_blocks(&data[begin..end], out, w)
+                    }
+                    cursor = end + 9
+                }
+            }
+        }
+    }
+    let mutable total: UnsignedWord = 0
+    let mutable good: UnsignedWord = 0
+    let mutable at: UnsignedWord = 0
+    while at < w {
+        let byte = out[at]
+        if byte < 128 or byte >= 192 {
+            total = total + 1
+            if is_letter(byte) or is_digit(byte) or is_space(byte) or byte >= 195 { good = good + 1 }
+        }
+        at = at + 1
+    }
+    if total == 0 or good * 10 < total * 7 { return 0 }
+    tidy(out, 0, w)
+}
+
+// ----------------------------------------------------------------------- pictures and the rest
+
+record Size { ok: Bool, width: UnsignedWord, height: UnsignedWord }
+
+// How wide and high a picture is, read from the opening of a PNG, GIF, BMP or JPEG file.
+function image_size(data: &Slice<UInt8>) -> Size
+    effects { read(data) }
+{
+    let none = Size { ok: false, width: 0, height: 0 }
+    if data.len < 26 { return none }
+    if data[0] == 137 and is_at(data, 1, &"PNG\r\n", false) {
+        return Size { ok: true, width: number32(data, 16, false), height: number32(data, 20, false) }
+    }
+    if is_at(data, 0, &"GIF8", false) {
+        return Size { ok: true, width: number16(data, 6, true), height: number16(data, 8, true) }
+    }
+    if is_at(data, 0, &"BM", false) {
+        let height = number32(data, 22, true)
+        return Size {
+            ok: true, width: number32(data, 18, true),
+            height: if height >= 2147483648 { 4294967296 - height } else { height },
+        }
+    }
+    if data[0] == 255 and data[1] == 216 {
+        let mutable at: UnsignedWord = 2
+        while at <= data.len - 9 and data[at] == 255 {
+            let marker = data[at + 1]
+            let length = number16(data, at + 2, false)
+            if marker >= 192 and marker <= 207 and marker != 196 and marker != 200 and marker != 204 {
+                return Size { ok: true, width: number16(data, at + 7, false), height: number16(data, at + 5, false) }
+            }
+            if length < 2 { return none }
+            at = at + 2 + length
+        }
+    }
+    none
+}
+
+// The runs of six or more printable characters in `data`, one a line: what can be read in a
+// file that is not text. Stops after `limit` bytes of them.
+function strings(data: &Slice<UInt8>, out: &mutable Slice<UInt8>, at: UnsignedWord) -> UnsignedWord
+    effects { read(data), write(out) }
+{
+    let limit = at + 20000
+    let mutable w = at
+    let mutable run: UnsignedWord = 0
+    let mutable r: UnsignedWord = 0
+    while r <= data.len and w < limit {
+        if r < data.len and data[r] >= 32 and data[r] <= 126 { run = run + 1 } else {
+            if run >= 6 {
+                if w > at { w = put_byte(out, w, '\n') }
+                w = put(out, w, data, r - run, r)
+            }
+            run = 0
+        }
+        r = r + 1
+    }
+    w
+}

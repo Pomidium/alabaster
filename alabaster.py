@@ -3,32 +3,36 @@
 
 One SQLite file holds every file you give it: its text (or, for files that are
 not text, a summary made automatically), its tags, and its links to other
-files. Everything is found again by keyword. Python standard library only.
+files. Everything is found again by keyword.
+
+This file is the shell: it keeps the database, runs the other programs a
+machine may have for reading files, and talks to whoever uses it. Everything
+that is worked out from bytes (what a file is, its text, its summary, the names
+it mentions, where a searched word stands) is the core, written in Truss
+(core/), which this file asks by running it.
 """
 import argparse
-import gzip
 import hashlib
-import html
-import io
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
 import sqlite3
-import struct
 import subprocess
 import sys
-import tarfile
 import time
-import zipfile
 import zlib
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-HEAD = 64 << 20          # bytes of a file read for extraction
-MAX_BODY = 2_000_000     # characters of text kept per file
+HERE = os.path.dirname(os.path.realpath(__file__))
+TARGETS = {("Darwin", "arm64"): "aarch64-apple-darwin", ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
+           ("Linux", "arm64"): "aarch64-unknown-linux-gnu", ("Linux", "x86_64"): "x86_64-unknown-linux-gnu"}
 SKIP_DIRS = {"node_modules", "__pycache__"}
+# What the core may ask other programs about (core/read.truss).
+NEED_PDF, NEED_IMAGE, NEED_MEDIA, NEED_FILE, NEED_DOC, NEED_SQLITE = 1, 2, 4, 8, 16, 32
 
 SCHEMA = """
 CREATE TABLE items(
@@ -70,6 +74,10 @@ CREATE TRIGGER items_au AFTER UPDATE OF name, summary, body, tags ON items BEGIN
 
 class Problem(Exception):
     """Something the caller can fix; printed without a traceback."""
+
+
+class CoreStopped(Problem):
+    """The core gave up on what it was asked."""
 
 
 # ---------------------------------------------------------------- the store
@@ -152,7 +160,33 @@ def set_tags(con, item_id, add=(), drop=()):
     return tags
 
 
-# ------------------------------------------------- turning a file into text
+# ------------------------------------------------------------ asking the core
+
+def core_path():
+    system = (platform.system(), platform.machine())
+    path = os.path.join(HERE, "programs", TARGETS.get(system, "none"), "alabaster-core")
+    if not os.path.exists(path):
+        raise Problem("Alabaster's core runs on Apple Silicon Macs and on Linux (arm64, x86-64); "
+                      "there is none for %s %s" % system)
+    return path
+
+
+def ask(*fields):
+    """Ask the core: fields out, fields back (core/wire.truss is the other side)."""
+    sent = b"".join(b"%d\n%s" % (len(f), f) for f in (f if isinstance(f, bytes) else str(f).encode() for f in fields))
+    done = subprocess.run([core_path()], input=b"%d\n%s" % (len(sent), sent), stdout=subprocess.PIPE)
+    if done.returncode:
+        raise CoreStopped("the core could not answer (%d)" % done.returncode)
+    got, at = [], 0
+    while at < len(done.stdout):
+        end = done.stdout.index(b"\n", at)
+        size = int(done.stdout[at:end])
+        got.append(done.stdout[end + 1:end + 1 + size])
+        at = end + 1 + size
+    return got
+
+
+# ------------------------------------- the other programs that can read a file
 
 def human(n):
     for unit in ("B", "KB", "MB", "GB"):
@@ -169,76 +203,7 @@ def run(cmd, timeout=60):
         return ""
 
 
-def as_text(data):
-    """The bytes as a string if they are text, else None."""
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        try:
-            return data.decode("utf-16")
-        except UnicodeDecodeError:
-            return None
-    if b"\x00" in data[:8192]:
-        return None
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError as e:
-        if e.start >= len(data) - 4 and len(data) >= HEAD:   # cut mid-character
-            return data[:e.start].decode("utf-8-sig", "replace")
-    sample = data[:8192]
-    odd = sum(1 for b in sample if b < 9 or 13 < b < 32)
-    return data.decode("latin-1") if sample and odd * 50 < len(sample) else None
-
-
-def strip_tags(markup, breaks=()):
-    for tag in breaks:
-        markup = re.sub(r"</%s\s*>" % tag, "\n", markup)
-    markup = re.sub(r"(?is)<(script|style)\b.*?</\1\s*>", " ", markup)
-    markup = re.sub(r"(?s)<[^>]*>", " " if not breaks else "", markup)
-    text = html.unescape(markup)
-    return re.sub(r"\n\s*\n+", "\n", re.sub(r"[ \t]+", " ", text)).strip()
-
-
-def zip_text(z, names):
-    def member(n):
-        return z.read(n).decode("utf-8", "replace")
-    if "word/document.xml" in names:
-        return "Word document", strip_tags(member("word/document.xml"), ["w:p"])
-    slides = sorted((n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n)),
-                    key=lambda n: int(re.findall(r"\d+", n)[-1]))
-    if slides:
-        parts = ["[slide %d]\n%s" % (i, strip_tags(member(n), ["a:p"])) for i, n in enumerate(slides, 1)]
-        return "PowerPoint, %d slides" % len(slides), "\n".join(parts)
-    if "xl/workbook.xml" in names:
-        sheets = re.findall(r'<sheet\b[^>]*\bname="([^"]*)"', member("xl/workbook.xml"))
-        cells = strip_tags(member("xl/sharedStrings.xml"), ["si"]) if "xl/sharedStrings.xml" in names else ""
-        return "Excel workbook, sheets: %s" % ", ".join(html.unescape(s) for s in sheets), cells
-    if "content.xml" in names and "mimetype" in names:
-        return "OpenDocument file", strip_tags(member("content.xml"), ["text:p", "text:h"])
-    pages = [n for n in names if n.lower().endswith((".xhtml", ".html", ".htm"))]
-    if "META-INF/container.xml" in names and pages:
-        return "EPUB book, %d sections" % len(pages), "\n".join(
-            strip_tags(member(n), ["p", "h1", "h2", "h3", "div", "li"]) for n in pages)
-    return "zip archive, %d entries" % len(names), "\n".join(names)
-
-
-def pdf_crude(data):
-    """Text of a simple PDF with nothing but zlib: good enough to search."""
-    out = []
-    for m in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
-        raw = m.group(1)
-        try:
-            raw = zlib.decompress(raw)
-        except zlib.error:
-            pass
-        for block in re.findall(rb"BT(.*?)ET", raw, re.S):
-            words = re.findall(rb"\(((?:\\.|[^\\()])*)\)", block)
-            line = b"".join(re.sub(rb"\\([()\\])", rb"\1", w) for w in words)
-            if line:
-                out.append(line.decode("latin-1"))
-    text = "\n".join(out)
-    good = sum(1 for c in text if c.isalnum() or c.isspace())
-    return text if text and good * 10 >= len(text) * 7 else ""
-
-
+# Swift, not Truss: it is calls into Apple's own readers from end to end.
 MAC_HELPER = r"""
 import Foundation
 import Vision
@@ -248,18 +213,19 @@ let a = CommandLine.arguments
 let url = URL(fileURLWithPath: a[2])
 if a[1] == "pdf" {
     guard let d = PDFDocument(url: url) else { exit(1) }
-    print("pages: \(d.pageCount)")
+    print("pages: \(d.pageCount)\n")
     print(d.string ?? "")
 } else {
     guard let img = NSImage(contentsOf: url),
           let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(1) }
-    print("size: \(cg.width)x\(cg.height)")
+    print("\(cg.width)x\(cg.height)")
     let ocr = VNRecognizeTextRequest()
     ocr.recognitionLevel = .accurate
     let cls = VNClassifyImageRequest()
     try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([ocr, cls])
     let labels = (cls.results ?? []).filter { $0.confidence > 0.3 }.prefix(8).map { $0.identifier }
-    print("shows: " + labels.joined(separator: ", "))
+    if !labels.isEmpty { print("shows: " + labels.joined(separator: ", ")) }
+    print("")
     for o in ocr.results ?? [] { if let c = o.topCandidates(1).first { print(c.string) } }
 }
 """
@@ -289,230 +255,151 @@ def mac_helper():
     return exe if ok else None
 
 
-def image_size(data):
+def sqlite_tables(path):
     try:
-        if data[:8] == b"\x89PNG\r\n\x1a\n":
-            return struct.unpack(">II", data[16:24])
-        if data[:4] == b"GIF8":
-            return struct.unpack("<HH", data[6:10])
-        if data[:2] == b"BM":
-            w, h = struct.unpack("<ii", data[18:26])
-            return w, abs(h)
-        if data[:2] == b"\xff\xd8":
-            i = 2
-            while i + 9 < len(data) and data[i] == 0xFF:
-                marker, length = data[i + 1], struct.unpack(">H", data[i + 2:i + 4])[0]
-                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
-                    h, w = struct.unpack(">HH", data[i + 5:i + 9])
-                    return w, h
-                i += 2 + length
-    except struct.error:
-        pass
-    return None
+        db = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+        rows = db.execute("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
+        db.close()
+    except sqlite3.Error:
+        return "", ""
+    return "SQLite database: %s" % ", ".join("%s %s" % r[:2] for r in rows), "\n".join(r[2] or "" for r in rows)
 
 
-IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".heic", ".heif", ".tif", ".tiff", ".ico", ".avif"}
-MEDIA_EXT = {".mp3", ".wav", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".aiff", ".wma",
-             ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp"}
+def tools(need, path):
+    """What the programs the core named say of a file: (details, text, what `file` calls it)."""
+    details = body = says = ""
+    if need & NEED_PDF:
+        body = run(["pdftotext", "-layout", path, "-"]) if shutil.which("pdftotext") else ""
+        if not body.strip() and mac_helper():
+            details, _, body = run([mac_helper(), "pdf", path]).partition("\n\n")
+    if need & NEED_IMAGE:
+        if mac_helper():
+            details, _, body = run([mac_helper(), "img", path]).partition("\n\n")
+        if not details and shutil.which("tesseract"):
+            body = run(["tesseract", path, "-"])
+    if need & NEED_MEDIA and shutil.which("ffprobe"):
+        details = run(["ffprobe", "-v", "quiet", "-of", "compact=nokey=0", "-show_entries",
+                       "format=duration:format_tags:stream=codec_type,codec_name,width,height,sample_rate", path])
+    if need & NEED_DOC and shutil.which("textutil"):
+        body = run(["textutil", "-convert", "txt", "-stdout", path])
+    if need & NEED_SQLITE:
+        details, body = sqlite_tables(path)
+    if need & NEED_FILE and shutil.which("file"):
+        says = run(["file", "-b", path])
+    return details, body[:4000000], says
 
 
-def image(path, data):
-    lines, helper = [], path and mac_helper()
-    seen = helper and run([helper, "img", path])
-    if seen:
-        rows = seen.splitlines()
-        lines.append(rows[0].replace("size: ", ""))
-        if rows[1].strip() != "shows:":
-            lines.append(rows[1])
-        words = "\n".join(rows[2:]).strip()
-    else:
-        size = image_size(data)
-        if size:
-            lines.append("%dx%d" % size)
-        words = run(["tesseract", path, "-"]).strip() if path and shutil.which("tesseract") else ""
-    if words:
-        lines.append("text in the image:")
-    return "image", "\n".join(lines), words
+def read_files(files):
+    """What each of some files is, by the core: for each (name, path, bytes), with a path or
+    with bytes, a dict of kind, stem, summary, body and refs; None for one that cannot be read."""
+    sent = ["read"]
+    for name, path, data in files:
+        sent += [name, os.fsencode(path) + b"\0" if path else b"", data or b""]
+    got, at, out, unsettled = ask(*sent), 0, [], []
+    hook = os.environ.get("ALABASTER_SUMMARIZER")
+    for name, path, data in files:
+        if got[at] != b"1":
+            out.append(None)
+            at += 1
+            continue
+        kind, need, stem, details, body, summary, refs = got[at + 1:at + 8]
+        at += 8
+        out.append({"kind": kind.decode(), "stem": stem.decode("utf-8", "replace"), "summary": summary, "body": body,
+                    "refs": refs.decode("utf-8", "replace").split()})
+        need = int(need)
+        said = hook and path and kind != b"text" and run(shlex.split(hook) + [path], timeout=300)
+        if (need or said) and path:
+            unsettled.append((len(out) - 1, [name, kind, details, body] + list(tools(need, path)) + [said or ""]))
+        elif need:
+            unsettled.append((len(out) - 1, [name, kind, details, body, "", "", "", ""]))
+    if unsettled:
+        got = ask("settle", *[f for _, fields in unsettled for f in fields])
+        for n, (index, _) in enumerate(unsettled):
+            out[index].update(kind=got[3 * n].decode(), summary=got[3 * n + 1], body=got[3 * n + 2])
+    for reading in out:
+        if reading:
+            reading["summary"] = reading["summary"].decode("utf-8", "replace")
+            reading["body"] = reading["body"].decode("utf-8", "replace")
+    return out
 
 
-def media(path):
-    out = run(["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", path])
-    if not out:
-        return ""
+def read_each(files):
+    """read_files, with one file the core gives up on costing that file alone."""
     try:
-        info = json.loads(out)
-    except ValueError:
-        return ""
-    lines, fmt = [], info.get("format", {})
-    if fmt.get("duration"):
-        secs = int(float(fmt["duration"]))
-        lines.append("duration %d:%02d" % (secs // 60, secs % 60))
-    for s in info.get("streams", []):
-        bits = [s.get("codec_type", "?"), s.get("codec_name", "?")]
-        if s.get("width"):
-            bits.append("%sx%s" % (s["width"], s["height"]))
-        if s.get("sample_rate"):
-            bits.append("%s Hz" % s["sample_rate"])
-        lines.append(" ".join(bits))
-    for k, v in sorted((fmt.get("tags") or {}).items()):
-        lines.append("%s: %s" % (k, v))
-    return "\n".join(lines)
+        return read_files(files)
+    except CoreStopped:
+        if len(files) == 1:
+            return [None]
+        return read_each(files[:len(files) // 2]) + read_each(files[len(files) // 2:])
 
 
-def strings(data, limit=20000):
-    found, total = [], 0
-    for m in re.finditer(rb"[\x20-\x7e]{6,}", data):
-        found.append(m.group().decode("ascii"))
-        total += len(found[-1])
-        if total > limit:
-            break
-    return "\n".join(found)
-
-
-def extract(name, data, path=None):
-    """(kind, details for the summary, searchable text) for any file at all."""
-    ext = os.path.splitext(name)[1].lower()
-    if not data:
-        return "empty", "an empty file: nothing in it (or not downloaded yet, if it sits in a cloud folder)", ""
-    if data[:4] == b"%PDF":
-        text = run(["pdftotext", "-layout", path, "-"]) if path and shutil.which("pdftotext") else ""
-        pages = ""
-        if not text and path and mac_helper():
-            got = run([mac_helper(), "pdf", path])
-            pages, _, text = got.partition("\n")
-        return "pdf", pages, text.strip() or pdf_crude(data)
-    if data[:4] == b"PK\x03\x04":
+def add(con, sources, tags=(), summary=None, embed=False):
+    """Put files in the store, or bring them up to date. A source is a path, or a (name, bytes)
+    pair for what has no file. Returns (id, what happened) for each, in order."""
+    results, fresh = [None] * len(sources), []
+    for n, source in enumerate(sources):
         try:
-            with zipfile.ZipFile(path or io.BytesIO(data)) as z:
-                what, text = zip_text(z, z.namelist())
-            return ("archive" if what.startswith("zip") else "document"), what, text
-        except (zipfile.BadZipFile, KeyError, OSError):
-            pass
-    if data[:16] == b"SQLite format 3\x00" and path:
-        try:
-            db = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
-            rows = db.execute("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
-            db.close()
-            return "database", "SQLite database: %s" % ", ".join("%s %s" % r[:2] for r in rows), \
-                "\n".join(r[2] or "" for r in rows)
-        except sqlite3.Error:
-            pass
-    if data[:2] == b"\x1f\x8b" or data[257:262] == b"ustar":
-        try:
-            with tarfile.open(path, "r:*") if path else tarfile.open(fileobj=io.BytesIO(data)) as t:
-                names = t.getnames()
-            return "archive", "tar archive, %d entries" % len(names), "\n".join(names)
-        except (tarfile.TarError, OSError, EOFError):
-            pass
-        try:
-            inner = gzip.GzipFile(fileobj=io.BytesIO(data)).read(HEAD)
-            kind, what, text = extract(name[:-3] if ext == ".gz" else name, inner)
-            return kind, ("gzip of: " + what).strip(), text
-        except (OSError, EOFError, zlib.error):
-            pass
-    if ext in IMAGE_EXT or image_size(data):
-        if ext != ".svg":
-            return image(path, data)
-    if (ext in MEDIA_EXT or data[4:8] == b"ftyp" or data[:4] in (b"RIFF", b"OggS", b"fLaC", b"ID3\x03", b"ID3\x04")) \
-            and path and shutil.which("ffprobe"):
-        got = media(path)
-        if got:
-            return "media", got, ""
-    text = as_text(data)
-    if text is not None:
-        if ext in (".html", ".htm", ".xhtml") or text.lstrip()[:15].lower().startswith(("<!doctype html", "<html")):
-            title = re.search(r"(?is)<title[^>]*>(.*?)</title>", text)
-            return "web page", ("title: " + html.unescape(title.group(1)).strip()) if title else "", \
-                strip_tags(text, ["p", "div", "li", "tr", "h1", "h2", "h3", "h4", "br"])
-        if text.startswith("{\\rtf"):
-            plain = run(["textutil", "-convert", "txt", "-stdout", path]) if path and shutil.which("textutil") else ""
-            return "document", "RTF document", plain or re.sub(r"\\[a-z]+-?\d* ?|[{}]", "", text)
-        return "text", "", text
-    if ext in (".doc", ".pages", ".wordml", ".webarchive") and path and shutil.which("textutil"):
-        plain = run(["textutil", "-convert", "txt", "-stdout", path])
-        if plain.strip():
-            return "document", "", plain
-    what = run(["file", "-b", path]).strip() if path and shutil.which("file") else ""
-    return "binary", what, strings(data)
-
-
-def summarize(name, kind, size, details, body):
-    head = "%s: %s, %s" % (name, kind, human(size))
-    lines = [head] + ([details] if details else [])
-    words = body.split()
-    if kind == "text":
-        lines[0] += ", %d lines, %d words" % (body.count("\n") + 1 if body else 0, len(words))
-        heads = re.findall(r"(?m)^#{1,3} +(.+)$", body)[:12] if name.lower().endswith((".md", ".markdown")) else []
-        if heads:
-            lines.append("headings: " + "; ".join(h.strip() for h in heads))
-    if words:
-        start = " ".join(words[:60])
-        lines.append("begins: " + (start[:400] + ("…" if len(words) > 60 or len(start) > 400 else "")))
-    elif kind not in ("text", "empty"):
-        lines.append("no readable text inside; describe it with: alabaster describe")
-    return "\n".join(lines)
-
-
-WIKILINK = re.compile(r"\[\[([^\[\]\n|#]+)(?:[#|][^\[\]\n]*)?\]\]")
-
-
-def store(con, key, name, data, size, mtime, sha, path=None, tags=(), summary=None, embed=False):
-    """Put one file in the store, or bring it up to date. Returns (id, what happened)."""
-    old = con.execute("SELECT * FROM items WHERE path=?", (key,)).fetchone()
-    if old and old["sha"] == sha:
-        item_id, status = old["id"], "unchanged"
-        con.execute("UPDATE items SET mtime=?, size=? WHERE id=?", (mtime, size, item_id))
-    else:
-        kind, details, body = extract(name, data, path)
-        hook = os.environ.get("ALABASTER_SUMMARIZER")
-        if hook and kind != "text" and path:
-            said = run(shlex.split(hook) + [path], timeout=300).strip()
-            details = (details + "\n" + said).strip() if said else details
-        body = body[:MAX_BODY]
-        made = summarize(name, kind, size, details, body)
-        stem = os.path.splitext(name)[0].lower()
-        if old:
-            item_id, status = old["id"], "updated"
-            keep = old["summary"] if old["described"] else made
-            con.execute("UPDATE items SET name=?, stem=?, kind=?, size=?, sha=?, mtime=?, summary=?, body=? WHERE id=?",
-                        (name, stem, kind, size, sha, mtime, keep, body, item_id))
-            con.execute("DELETE FROM refs WHERE src=?", (item_id,))
+            if isinstance(source, tuple):
+                name, data = source
+                key, path, size, mtime, sha = "stdin:" + name, None, len(data), time.time(), hashlib.sha256(data).hexdigest()
+            else:
+                key = path = os.path.abspath(source)
+                name, data, st = os.path.basename(path), None, os.stat(path)
+                size, mtime = st.st_size, st.st_mtime
+                old = con.execute("SELECT id, size, mtime FROM items WHERE path=?", (key,)).fetchone()
+                if old and old["size"] == size and old["mtime"] == mtime and not (tags or summary or embed):
+                    results[n] = (old["id"], "unchanged")
+                    continue
+                digest = hashlib.sha256()
+                with open(path, "rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        digest.update(chunk)
+                sha = digest.hexdigest()
+        except OSError as e:
+            results[n] = (None, "failed: %s" % e.strerror)
+            continue
+        old = con.execute("SELECT id, sha, described FROM items WHERE path=?", (key,)).fetchone()
+        if old and old["sha"] == sha:
+            con.execute("UPDATE items SET mtime=?, size=? WHERE id=?", (mtime, size, old["id"]))
+            results[n] = (old["id"], "unchanged")
         else:
-            status = "added"
-            item_id = con.execute(
-                "INSERT INTO items(path, name, stem, kind, size, sha, mtime, added, summary, body) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (key, name, stem, kind, size, sha, mtime, time.time(), made, body)).lastrowid
-        if kind in ("text", "web page"):
-            for target in set(WIKILINK.findall(body)):
-                target = os.path.basename(target.strip()).lower()
-                con.execute("INSERT OR IGNORE INTO refs VALUES(?,?)", (item_id, target))
-        note(con, status, item_id, key)
-    if summary:
-        con.execute("UPDATE items SET summary=?, described=1 WHERE id=?", (summary, item_id))
-    if tags:
-        set_tags(con, item_id, add=tags)
-    if embed:
-        if path:
-            with open(path, "rb") as f:
-                data = f.read()
-        con.execute("INSERT OR REPLACE INTO blobs VALUES(?,?)", (item_id, zlib.compress(data, 6)))
-    return item_id, status
-
-
-def add_path(con, path, **opts):
-    full = os.path.abspath(path)
-    st = os.stat(full)
-    old = con.execute("SELECT id, size, mtime FROM items WHERE path=?", (full,)).fetchone()
-    if old and old["size"] == st.st_size and old["mtime"] == st.st_mtime \
-            and not (opts.get("tags") or opts.get("summary") or opts.get("embed")):
-        return old["id"], "unchanged"
-    digest = hashlib.sha256()
-    with open(full, "rb") as f:
-        data = f.read(HEAD)
-        digest.update(data)
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            digest.update(chunk)
-    return store(con, full, os.path.basename(full), data, st.st_size, st.st_mtime, digest.hexdigest(), full, **opts)
+            fresh.append((n, key, name, path, data, size, mtime, sha, old))
+    while fresh:    # asked a batch at a time, so that no answer is larger than memory likes
+        batch, weight = [], 0
+        while fresh and len(batch) < 256 and weight < (64 << 20):
+            batch.append(fresh.pop(0))
+            weight += min(batch[-1][5], 2 << 20)
+        readings = read_each([(b[2], b[3], b[4]) for b in batch])
+        for (n, key, name, path, data, size, mtime, sha, old), reading in zip(batch, readings):
+            if reading is None:
+                results[n] = (None, "failed: could not be read")
+            elif old:
+                keep = con.execute("SELECT summary FROM items WHERE id=?", (old["id"],)).fetchone()[0] \
+                    if old["described"] else reading["summary"]
+                con.execute("UPDATE items SET name=?, stem=?, kind=?, size=?, sha=?, mtime=?, summary=?, body=? WHERE id=?",
+                            (name, reading["stem"], reading["kind"], size, sha, mtime, keep, reading["body"], old["id"]))
+                con.execute("DELETE FROM refs WHERE src=?", (old["id"],))
+                results[n] = (old["id"], "updated")
+            else:
+                results[n] = (con.execute(
+                    "INSERT INTO items(path, name, stem, kind, size, sha, mtime, added, summary, body) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (key, name, reading["stem"], reading["kind"], size, sha, mtime, time.time(), reading["summary"],
+                     reading["body"])).lastrowid, "added")
+            if reading:
+                for target in reading["refs"]:
+                    con.execute("INSERT OR IGNORE INTO refs VALUES(?,?)", (results[n][0], target))
+                note(con, results[n][1], results[n][0], key)
+    for source, (item_id, _) in zip(sources, results):
+        if item_id is None:
+            continue
+        if summary:
+            con.execute("UPDATE items SET summary=?, described=1 WHERE id=?", (summary, item_id))
+        if tags:
+            set_tags(con, item_id, add=tags)
+        if embed:
+            data = source[1] if isinstance(source, tuple) else open(source, "rb").read()
+            con.execute("INSERT OR REPLACE INTO blobs VALUES(?,?)", (item_id, zlib.compress(data, 6)))
+    return results
 
 
 def walk(paths, skip):
@@ -534,12 +421,9 @@ def like(term):
     return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def search(con, query="", tag=None, kind=None, limit=20, only=None):
-    """Items holding every word of the query (any part of a word counts), best first."""
-    try:
-        terms = shlex.split(query)
-    except ValueError:
-        terms = query.split()
+def search(con, terms=(), tag=None, kind=None, limit=20, only=None):
+    """Items holding every one of the terms (any part of a word counts), best first."""
+    terms = terms.split() if isinstance(terms, str) else [t for t in terms if t]
     source = "fts d JOIN items i ON i.id = d.rowid" if has_fts(con) else "doc d JOIN items i ON i.id = d.id"
     where, args, order = [], [], []
     for t in terms:
@@ -560,22 +444,26 @@ def search(con, query="", tag=None, kind=None, limit=20, only=None):
     sql = "SELECT i.* FROM %s %s ORDER BY %s i.added DESC, i.id DESC LIMIT ?" % (
         source, ("WHERE " + " AND ".join(where)) if where else "",
         "i.name LIKE ? ESCAPE '\\' DESC, i.summary LIKE ? ESCAPE '\\' DESC," if order else "")
-    return terms, con.execute(sql, args + order + [limit]).fetchall()
+    return con.execute(sql, args + order + [limit]).fetchall()
 
 
-def matches(row, terms, most=3):
-    """Where the words sit: (place, line number, the line cut around the word)."""
-    low, out = [t.lower() for t in terms], []
-    for place in ("summary", "body"):
-        for n, line in enumerate((row[place] or "").splitlines(), 1):
-            folded = line.lower()
-            at = min([p for p in (folded.find(t) for t in low) if p >= 0] or [-1])
-            if at >= 0:
-                a, b = max(0, at - 70), min(len(line), at + 110)
-                out.append((place, n, ("…" if a else "") + line[a:b].strip() + ("…" if b < len(line) else "")))
-                if most and len(out) >= most:
-                    return out
-    return out
+def matches(rows, terms, most=3):
+    """Where the terms stand in each item, by the core: for each a list of
+    (summary or body, line number, the line cut around the term)."""
+    if not rows or not terms:
+        return [[] for _ in rows]
+    sent = ["match", most, len(terms)] + list(terms)
+    for r in rows:
+        sent += [r["summary"] or "", r["body"] or ""]
+    got, out, at = ask(*sent), [[]], 0
+    while at < len(got):
+        if got[at]:
+            out[-1].append((got[at].decode(), int(got[at + 1]), got[at + 2].decode("utf-8", "replace")))
+            at += 3
+        else:                       # an empty field closes one item's list
+            out.append([])
+            at += 1
+    return out[:len(rows)]
 
 
 def related(con, item_id):
@@ -643,7 +531,7 @@ def main(argv=None):
     p.add_argument("-n", "--name", help="name for what comes from standard input")
     p.add_argument("-e", "--embed", action="store_true", help="keep the file itself inside the store too")
     p = command("search", "find by keyword in names, summaries, text and tags", aliases=["find", "list"])
-    p.add_argument("query", nargs="*", help="words that must all be present; any part of a word matches")
+    p.add_argument("query", nargs="*", help="words that must all be present; any part of a word matches; quote a phrase")
     p.add_argument("-t", "--tag")
     p.add_argument("-k", "--kind", help="text, document, pdf, image, media, archive, database, web page, binary, empty")
     p.add_argument("-l", "--limit", type=int, default=20)
@@ -696,20 +584,12 @@ def main(argv=None):
         cmd = {"find": "search", "list": "search"}.get(args.cmd, args.cmd)
 
         if cmd == "add":
-            opts = dict(tags=split_tags(args.tag), summary=args.summary, embed=args.embed)
             skip = {os.path.abspath(db_path) + end for end in ("", "-journal", "-wal", "-shm")}
+            paths = list(walk(args.paths, skip))
+            sources = [(args.name or "note-%d.txt" % time.time(), sys.stdin.buffer.read()) if p == "-" else p
+                       for p in paths]
             data, counts = [], {}
-            for path in walk(args.paths, skip):
-                try:
-                    if path == "-":
-                        raw = sys.stdin.buffer.read()
-                        name = args.name or "note-%d.txt" % time.time()
-                        item_id, status = store(con, "stdin:" + name, name, raw, len(raw), time.time(),
-                                                hashlib.sha256(raw).hexdigest(), **opts)
-                    else:
-                        item_id, status = add_path(con, path, **opts)
-                except OSError as e:
-                    item_id, status = None, "failed: %s" % e.strerror
+            for path, (item_id, status) in zip(paths, add(con, sources, split_tags(args.tag), args.summary, args.embed)):
                 counts[status] = counts.get(status, 0) + 1
                 data.append({"id": item_id, "path": path, "status": status})
                 if len(data) <= 50:
@@ -721,10 +601,9 @@ def main(argv=None):
         elif cmd == "search":
             only = find_item(con, args.only)["id"] if args.only else None
             most = 0 if args.only else args.matches
-            terms, rows = search(con, " ".join(args.query), args.tag, args.kind, args.limit, only)
+            rows = search(con, args.query, args.tag, args.kind, args.limit, only)
             data = []
-            for r in rows:
-                found = matches(r, terms, most) if terms else []
+            for r, found in zip(rows, matches(rows, args.query, most)):
                 data.append(dict(brief(r), matches=[{"in": m[0], "line": m[1], "text": m[2]} for m in found]))
                 out.append(line(r))
                 out += ["    %s:%d  %s" % m for m in found]
@@ -737,7 +616,7 @@ def main(argv=None):
             body = r["body"] or ""
             if args.lines:
                 a, _, b = args.lines.partition("-")
-                rows = body.splitlines()
+                rows = body.split("\n")
                 a, b = max(1, int(a or 1)), int(b or a or len(rows))
                 body = "\n".join("%d  %s" % (n, t) for n, t in enumerate(rows[a - 1:b], a))
             data = dict(brief(r), sha256=r["sha"], summary=r["summary"], related=sorted(ties),

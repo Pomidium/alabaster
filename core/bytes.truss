@@ -1,0 +1,178 @@
+// Bytes: the small operations everything else is built from.
+//
+// Text is written into a room (a slice with spare space) at a position, and the position after
+// it is returned. Writing stops at the end of the room: nothing here can write outside one.
+
+function put_byte(out: &mutable Slice<UInt8>, at: UnsignedWord, value: UInt8) -> UnsignedWord
+    effects { write(out) }
+    ensures (if at < out.len { result == at + 1 } else { result == at })
+    terminates
+{
+    if at < out.len {
+        out[at] = value
+        return at + 1
+    }
+    at
+}
+
+// `source[lo..hi]` written at `at`, as much of it as there is room for.
+function put(out: &mutable Slice<UInt8>, at: UnsignedWord, source: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord)
+    -> UnsignedWord
+    effects { write(out), read(source) }
+    ensures result >= at and (result <= out.len or result == at)
+{
+    let mutable w = at
+    let mutable r = lo
+    while r < hi and r < source.len and w < out.len
+        invariant w >= at and (w <= out.len or w == at)
+    {
+        out[w] = source[r]
+        w = w + 1
+        r = r + 1
+    }
+    w
+}
+
+function put_text(out: &mutable Slice<UInt8>, at: UnsignedWord, text: &Slice<UInt8>) -> UnsignedWord
+    effects { write(out), read(text) }
+{
+    put(out, at, text, 0, text.len)
+}
+
+function put_number(out: &mutable Slice<UInt8>, at: UnsignedWord, value: UnsignedWord) -> UnsignedWord
+    effects { write(out) }
+{
+    let mutable w = at
+    if value >= 10 { w = put_number(out, w, value / 10) }
+    put_byte(out, w, '0' + UInt8(value modulo 10))
+}
+
+function lower(byte: UInt8) -> UInt8
+    ensures (if byte >= 'A' and byte <= 'Z' { result == byte + 32 } else { result == byte })
+    terminates
+{
+    if byte >= 'A' and byte <= 'Z' { byte + 32 } else { byte }
+}
+
+function is_space(byte: UInt8) -> Bool
+    terminates
+{
+    byte == 32 or (byte >= 9 and byte <= 13)
+}
+
+function is_digit(byte: UInt8) -> Bool
+    terminates
+{
+    byte >= '0' and byte <= '9'
+}
+
+function is_letter(byte: UInt8) -> Bool
+    terminates
+{
+    (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z')
+}
+
+// Whether `text` stands in `data` at `at`. With `fold`, letters match whatever their case
+// (`text` is then given in small letters).
+function is_at(data: &Slice<UInt8>, at: UnsignedWord, text: &Slice<UInt8>, fold: Bool) -> Bool
+    effects { read(data), read(text) }
+{
+    if at > data.len or text.len > data.len - at { return false }
+    let mutable i: UnsignedWord = 0
+    while i < text.len {
+        let byte = if fold { lower(data[at + i]) } else { data[at + i] }
+        if byte != text[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Where `byte` first stands in `data[lo..hi]`; `hi` when it does not.
+function find_byte(data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord, byte: UInt8) -> UnsignedWord
+    effects { read(data) }
+{
+    let stop = if hi < data.len { hi } else { data.len }
+    let mutable at = lo
+    while at < stop and data[at] != byte { at = at + 1 }
+    if at < stop { at } else { hi }
+}
+
+// Where `text` first stands in `data[lo..hi]`; `hi` when it does not.
+function find(data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord, text: &Slice<UInt8>, fold: Bool) -> UnsignedWord
+    effects { read(data), read(text) }
+{
+    let stop = if hi < data.len { hi } else { data.len }
+    if text.len == 0 or stop < text.len { return hi }
+    let last = stop - text.len + 1
+    let first = text[0]
+    let mutable at = lo
+    while at < last {
+        if fold {
+            if lower(data[at]) == first and is_at(data, at, text, true) { return at }
+        } else {
+            at = find_byte(data, at, last, first)
+            if at >= last { return hi }
+            if text.len == 1 or is_at(data, at, text, false) { return at }
+        }
+        at = at + 1
+    }
+    hi
+}
+
+// Whether `data[lo..hi]` ends with `text`, whatever the case of its letters.
+function ends_with(data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord, text: &Slice<UInt8>) -> Bool
+    effects { read(data), read(text) }
+{
+    if hi > data.len or hi < lo or hi - lo < text.len { return false }
+    is_at(data, hi - text.len, text, true)
+}
+
+// Whether `data[lo..hi]` ends with one of the endings in `list`, each closed by a `|`.
+function ends_with_one_of(data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord, list: &Slice<UInt8>) -> Bool
+    effects { read(data), read(list) }
+{
+    let mutable start: UnsignedWord = 0
+    let mutable at: UnsignedWord = 0
+    while at < list.len {
+        if list[at] == '|' {
+            if at > start and ends_with(data, lo, hi, &list[start..at]) { return true }
+            start = at + 1
+        }
+        at = at + 1
+    }
+    false
+}
+
+// Whether there is anything but space in `data[lo..hi]`.
+function has_words(data: &Slice<UInt8>, lo: UnsignedWord, hi: UnsignedWord) -> Bool
+    effects { read(data) }
+{
+    let mutable at = lo
+    while at < hi and at < data.len {
+        if is_space(data[at]) == false { return true }
+        at = at + 1
+    }
+    false
+}
+
+// A number of two or four bytes, the smallest byte first (`little`) or last.
+function number16(data: &Slice<UInt8>, at: UnsignedWord, little: Bool) -> UnsignedWord
+    effects { read(data) }
+    ensures result <= 65535
+{
+    if at > data.len or data.len - at < 2 { return 0 }
+    let first = UnsignedWord(data[at])
+    let second = UnsignedWord(data[at + 1])
+    if little { second * 256 + first } else { first * 256 + second }
+}
+
+function number32(data: &Slice<UInt8>, at: UnsignedWord, little: Bool) -> UnsignedWord
+    effects { read(data) }
+{
+    if at > data.len or data.len - at < 4 { return 0 }
+    if little {
+        number16(data, at + 2, true) * 65536 + number16(data, at, true)
+    } else {
+        number16(data, at, false) * 65536 + number16(data, at + 2, false)
+    }
+}

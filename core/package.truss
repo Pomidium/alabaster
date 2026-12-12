@@ -1,0 +1,16 @@
+package "alabaster-core" {
+    requires Files from "truss/io/files" version "1.0.0"
+    bind Files to provider "truss/io/files/local" version "1.0.0"
+    requires Memory from "truss/memory/regions" version "1.0.0"
+    bind Memory to provider "truss/memory/regions/system" version "1.0.0"
+    requires Deflate from "truss/compress/deflate" version "1.0.0"
+    bind Deflate to provider "truss/compress/deflate/inline" version "1.0.0"
+    requires Gzip from "truss/compress/gzip" version "1.0.0"
+    bind Gzip to provider "truss/compress/gzip/inline" version "1.0.0"
+    requires Zlib from "truss/compress/zlib" version "1.0.0"
+    bind Zlib to provider "truss/compress/zlib/inline" version "1.0.0"
+    requires Utf8 from "truss/encoding/utf8" version "1.0.0"
+    bind Utf8 to provider "truss/encoding/utf8/inline" version "1.0.0"
+    requires UnicodeCase from "truss/text/unicode/case" version "1.0.0"
+    bind UnicodeCase to provider "truss/text/unicode/case/inline" version "1.0.0"
+}

@@ -1,0 +1,121 @@
+// Wire: how the shell (alabaster.py) asks this program.
+//
+// What is asked arrives on standard input: its size in bytes in decimal, a newline, and then
+// fields, each its length in decimal, a newline, and that many bytes. The first field names what
+// is asked. The answer is fields again, on standard output.
+
+// A field of what was asked: `ask[at..stop]`, the next one beginning at `stop`.
+record Field { ok: Bool, at: UnsignedWord, stop: UnsignedWord }
+
+function field(ask: &Slice<UInt8>, at: UnsignedWord) -> Field
+    effects { read(ask) }
+    ensures (if result.ok { result.at <= result.stop and result.stop <= ask.len } else { true })
+{
+    let mutable cursor = at
+    let mutable size: UnsignedWord = 0
+    let mutable digits: UnsignedWord = 0
+    while cursor < ask.len and is_digit(ask[cursor]) and digits < 12 {
+        size = size * 10 + UnsignedWord(ask[cursor] - '0')
+        cursor = cursor + 1
+        digits = digits + 1
+    }
+    if digits == 0 or cursor >= ask.len or ask[cursor] != '\n' { return Field { ok: false, at: 0, stop: 0 } }
+    let start = cursor + 1
+    if size > ask.len - start { return Field { ok: false, at: 0, stop: 0 } }
+    Field { ok: true, at: start, stop: start + size }
+}
+
+// A field read as a count.
+function count(ask: &Slice<UInt8>, it: Field) -> UnsignedWord
+    effects { read(ask) }
+{
+    let mutable value: UnsignedWord = 0
+    let mutable at = it.at
+    while at < it.stop and at < ask.len and at - it.at < 15 and is_digit(ask[at]) {
+        value = value * 10 + UnsignedWord(ask[at] - '0')
+        at = at + 1
+    }
+    value
+}
+
+// Whether a field holds exactly `name`.
+function named(ask: &Slice<UInt8>, it: Field, name: &Slice<UInt8>) -> Bool
+    effects { read(ask), read(name) }
+{
+    it.ok and it.stop - it.at == name.len and is_at(ask, it.at, name, false)
+}
+
+// The size that opens what is asked; nothing when the input does not open with one.
+function asked_size() -> UnsignedWord
+    imports F = Files
+    effects { host_io }
+{
+    let mutable size: UnsignedWord = 0
+    let mutable digits: UnsignedWord = 0
+    let mutable one: [UInt8; 1] = [0; 1]
+    while digits < 12 {
+        match F.read_input(&mutable one) {
+            Progress(got) => {
+                if got == 1 {
+                    if one[0] == '\n' { return size }
+                    if is_digit(one[0]) == false { return 0 }
+                    size = size * 10 + UnsignedWord(one[0] - '0')
+                    digits = digits + 1
+                }
+            },
+            EndOfInput => { return 0 },
+            Interrupted => {},
+            Failed(_) => { return 0 },
+        };
+    }
+    0
+}
+
+// Standard input read into `room` until it is full or the input ends; how much was read.
+function read_asked(room: &mutable Slice<UInt8>) -> UnsignedWord
+    imports F = Files
+    effects { host_io, write(room) }
+{
+    let mutable used: UnsignedWord = 0
+    while used < room.len {
+        match F.read_input(&mutable room[used..room.len]) {
+            Progress(got) => {
+                if got == 0 or got > room.len - used { return used }
+                used = used + got
+            },
+            EndOfInput => { return used },
+            Interrupted => {},
+            Failed(_) => { return used },
+        };
+    }
+    used
+}
+
+// One field of the answer.
+function answer(bytes: &Slice<UInt8>) -> ()
+    imports F = Files
+    effects { host_io, read(bytes) }
+{
+    let mutable head: [UInt8; 24] = [0; 24]
+    let mutable at = put_number(&mutable head, 0, bytes.len)
+    at = put_byte(&mutable head, at, '\n')
+    F.write_all_output(&head[0..at]);
+    if bytes.len > 0 { F.write_all_output(bytes); }
+}
+
+function answer_number(value: UnsignedWord) -> ()
+    imports F = Files
+    effects { host_io }
+{
+    let mutable digits: [UInt8; 24] = [0; 24]
+    let at = put_number(&mutable digits, 0, value)
+    answer(&digits[0..at])
+}
+
+// Fields already written out in full, answered as they are.
+function answer_raw(bytes: &Slice<UInt8>) -> ()
+    imports F = Files
+    effects { host_io, read(bytes) }
+{
+    if bytes.len > 0 { F.write_all_output(bytes); }
+}
