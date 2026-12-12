@@ -8,10 +8,10 @@ A second brain for AI agents. Give it any file; it keeps the file's text, or, wh
 
 ## Install
 
-    git clone git@github.com:Pomidium/alabaster.git
+    git clone https://github.com/Pomidium/alabaster.git
     ln -s "$PWD/alabaster/alabaster.py" ~/.local/bin/alabaster
 
-or `pip install git+ssh://git@github.com/Pomidium/alabaster.git`, or just copy `alabaster.py` and run it with `python3`.
+or `pip install git+https://github.com/Pomidium/alabaster.git`, or just copy `alabaster.py` and run it with `python3`.
 
 ## Use
 
