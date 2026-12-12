@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alabaster-brain"
+version = "0.1.0"
+description = "A second brain for AI agents: any file in, found again by keyword, tied together by tags and links."
+readme = "README.md"
+requires-python = ">=3.8"
+
+[project.scripts]
+alabaster = "alabaster:main"
+
+[tool.setuptools]
+py-modules = ["alabaster"]
